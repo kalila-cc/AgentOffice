@@ -100,7 +100,7 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
       .sort(),
     [...doc.matchAll(/^## (.+)$/gm)].map((m) => m[1]).sort(),
   );
-  for (const topic of ['project', 'department', 'worker', 'reporting', 'workload', 'all'])
+  for (const topic of ['project', 'sessions', 'department', 'worker', 'reporting', 'workload', 'all'])
     assert.ok(topics.includes(topic));
 
   const requests = [
@@ -287,6 +287,9 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     const initial = await call('status', scope);
     assert.equal(initial.scope.type, 'department');
     const worker = await call('createMember', { ...register, name: '丙', sessionId: 'thread-c' });
+    const bind = { memberId: worker.id, actorId: dept.leadId, expectedSessionId: '' };
+    assert.match(await call('updateMember', { ...bind, sessionId: 'other' }, true), /会话已变更/);
+    assert.equal((await call('updateMember', { ...bind, sessionId: 'thread-c' })).id, worker.id);
     await call('createMember', { ...register, name: '丁', sessionId: 'thread-c' }, true);
     await call('createMember', { ...register, name: '丁', sessionId: 'thread-d' });
     const team = await call('snapshot', { projectId, view: 'team', limit: 2, offset: 1 });

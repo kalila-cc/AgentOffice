@@ -60,7 +60,7 @@ async function verifyHeaderSwitch(app, p, page, labels) {
 }
 
 // Capture the real IPC payload without overwriting the desktop user's clipboard.
-async function verifySetupPrompt(app, p) {
+async function verifySetupPrompt(app, p, projectId) {
   const capture = await app.evaluateHandle(({ clipboard }) => {
     const write = clipboard.writeText;
     let value;
@@ -97,13 +97,28 @@ async function verifySetupPrompt(app, p) {
     assert.doesNotMatch(copied, /\n|mcp (add|remove)|config\.toml|createProject|undefined|浮岛物语/);
     assert.ok(await setup.evaluate((el) => el.scrollWidth <= el.clientWidth));
     await toggle.click();
-    const team = p.locator('.codeblock').filter({ hasText: '侧栏 Codex 会话' });
-    await team.getByRole('button').click();
+    const team = p.locator('.team-panel');
+    await team.getByRole('button', { name: '复制组队指令' }).click();
+    await p
+      .locator('.toast')
+      .getByText(/已复制组队指令/)
+      .waitFor();
     const collaboration = await capture.evaluate((c) => c.read());
-    assert.equal(collaboration, await team.locator('code').innerText());
-    assert.match(collaboration, /已确认.*一线成员.*复用已有会话.*不用子代理.*dispatch/);
-    assert.doesNotMatch(collaboration, /浮岛物语|undefined/);
+    await team.locator('summary').click();
+    assert.equal(collaboration, await team.locator('.longtext').innerText());
+    assert.match(
+      collaboration,
+      /现有及后续新增.*一线成员.*侧栏 Codex 会话.*复用已有会话.*不用子代理.*返工消息.*无需.*再次确认.*dispatch/,
+    );
+    assert.doesNotMatch(collaboration, /已确认的分工|浮岛物语|undefined/);
+    if (projectId) {
+      assert.ok(collaboration.includes(projectId));
+      assert.match(await team.innerText(), /已绑定 0 \/ 4 人/);
+    } else assert.match(collaboration, /缺少时创建项目/);
+    const query = await p.locator('.codeblock code').filter({ hasText: '不创建会话或启动任务' }).innerText();
+    assert.match(query, /只读/);
     assert.ok(await team.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await team.locator('summary').click();
     await setup.scrollIntoViewIfNeeded();
   } finally {
     await capture.evaluate((c) => c.restore());
@@ -414,6 +429,11 @@ async function verifyControlRows(app, p) {
     s.call('createMember', { departmentId: snap.departments[0].id, name: '另一会话丁', role: '动作师' });
     await p.getByText('另一会话丁', { exact: true }).waitFor();
     s.close();
+    await hit('接入 Codex');
+    await p.locator('.live-summary').waitFor();
+    await p.locator('.setup-panel').getByText('正在检查…').waitFor({ state: 'hidden', timeout: 15000 });
+    await verifySetupPrompt(app, p, pr.id);
+    await hit('组织架构');
     console.log('Activity, inbox, resources and IPC automatic refresh ready');
     assert.deepEqual(errors, []);
   } catch (e) {

@@ -5,7 +5,7 @@
 const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
 const instructions =
-  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，团队人数可以超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用 list 查项目。决策前用 status 传自己的 memberId，检查 departments 和 dispatch，保存 cursor。下次唤醒后按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等高负载任务先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。工具只管理本机协作记录，不会启动会话。';
+  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿逐人或逐批重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 departments 和 dispatch，保存 cursor。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -45,7 +45,7 @@ function add(name, description, properties, required, readOnly = false, destruct
 add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
 add(
   'guide',
-  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，部门主管用 department，一线成员用 worker。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
+  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、复用和绑定用 sessions，主管用 department，一线成员用 worker。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
   { topic: choice(...topics) },
   [],
   true,
@@ -115,10 +115,11 @@ add(
 );
 add(
   'updateMember',
-  '更新资料、调岗、休眠或绑定唯一会话。sessionId 传空字符串解绑。',
+  '更新资料、调岗、休眠或绑定唯一会话。首次绑定传真实 sessionId 和 expectedSessionId 空字符串，避免覆盖已有会话。sessionId 传空字符串解绑。',
   {
     memberId: id,
     ...member,
+    expectedSessionId: { ...login.sessionId, description: '仅在绑定与上次读取一致时更新。空字符串代表尚未绑定。' },
     status: choice('idle', 'working', 'waiting', 'sleeping'),
   },
   ['memberId'],

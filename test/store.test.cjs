@@ -25,6 +25,23 @@ function fixture(t, dbPath = ':memory:', capacity = fixed) {
   return { db, call, project, projectId, dept, c, d, pack, snapshot };
 }
 
+test('独立会话补位只允许首个绑定，重复登记不写事件，过期请求不能覆盖会话或资料', (t) => {
+  const { call, c, d, dept, snapshot } = fixture(t);
+  const args = { actorId: dept.leadId, memberId: c.id, expectedSessionId: '', sessionId: 'new-thread' };
+  const first = call('updateMember', args);
+  assert.equal(first.sessionId, 'new-thread');
+  const before = snapshot();
+  assert.deepEqual(call('updateMember', { ...args, actorId: c.id }), first);
+  assert.throws(() => call('updateMember', { ...args, sessionId: 'other', role: 'stale' }), /会话已变更/);
+  assert.throws(() => call('updateMember', { ...args, actorId: d.id }), /仅负责人/);
+  assert.throws(() => call('updateMember', { memberId: c.id, expectedSessionId: '' }), /同时传入/);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(
+    call('updateMember', { ...args, expectedSessionId: 'new-thread', sessionId: 'replaced' }).sessionId,
+    'replaced',
+  );
+});
+
 test('职责、同岗并行、会话绑定、负责人创建失败时原子回滚', (t) => {
   const { call, project, projectId, dept, c, d, snapshot } = fixture(t);
   assert.equal(project.maxActive, 4);

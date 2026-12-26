@@ -21,6 +21,7 @@ import {
   ArrowBendUpRight,
   CheckCircle,
   ClockClockwise,
+  UsersThree,
 } from '@phosphor-icons/react';
 import {
   useDesk,
@@ -691,26 +692,63 @@ function ConnectionSetup() {
     </div>
   );
 }
+function TeamSetup() {
+  const { data, copy } = useDesk();
+  if (data.project.archived) return null;
+  const scope = data.demo
+    ? '按我的目标查找项目，缺少时创建项目并将当前会话登记为负责人'
+    : '管理项目 ' + data.project.id;
+  const prompt =
+    '请使用 agentoffice ' +
+    scope +
+    '。读 project 和 sessions 指南，按项目负责人、部门主管和一线成员三级分工。请直接为本项目现有及后续新增的主管和一线成员各创建一个独立的侧栏 Codex 会话，复用已有会话，绑定真实 ID 并核对，不用子代理。在本项目内请直接向这些会话发送必要的派工、恢复、验收和返工消息，无需逐人或逐批再次确认。保留在途工作和已有成果，按 dispatch 分批开工，遵守并发上限。';
+  const bound = data.members.filter((m) => m.sessionId).length;
+  return (
+    <div className="live-panel team-panel">
+      <div className="flex flex-wrap gap-3 items-center justify-between">
+        <h2>
+          <UsersThree />
+          独立会话协作
+          {!data.demo && (
+            <span className="status">
+              已绑定 {bound} / {data.members.length} 人
+            </span>
+          )}
+        </h2>
+        <button
+          type="button"
+          className="btn primary"
+          onClick={() => copy(prompt, '已复制组队指令，请发给项目负责人')}
+        >
+          <Copy weight="bold" aria-hidden="true" />
+          复制组队指令
+        </button>
+      </div>
+      <p>
+        把指令发给项目负责人，{data.demo ? '并说明项目目标。' : '即可为当前项目组队。'}
+        负责人会复用已有会话，直接为缺少会话的成员和后续新增成员创建独立会话并派工。发送后可能消耗额度。
+      </p>
+      <details>
+        <summary>预览组队指令</summary>
+        <div className="codeblock longtext mt-2">{prompt}</div>
+      </details>
+    </div>
+  );
+}
 function Bridge() {
   const { data } = useDesk();
-  const prompt = data.demo
-    ? '请先读 agentoffice 的 project 指南，查重后按我的目标建立项目，登记当前会话为负责人。按项目负责人、部门主管、一线成员三级分工，同岗可多人，每项任务都应能独立验收。先给我分工方案，暂不开新会话或启动任务。'
-    : '使用 agentoffice 的 status 查询项目 ' +
+  const query = data.demo
+    ? '请使用 agentoffice，只读列出本机项目和各项目的进度，不创建会话或启动任务。'
+    : '请使用 agentoffice 的 status 只读查询项目 ' +
       data.project.id +
-      '，按当前会话的职责查看任务和直属成员的汇报。告诉我已验收的成果、遇到的问题和需要我决定的事项。保存 cursor，收到新消息后再用 changes 查询变化。';
-  const collaborate =
-    '请按我已确认的分工，使用 agentoffice 管理' +
-    (data.demo ? '本项目' : '项目 ' + data.project.id) +
-    '。先读 project 指南，核对部门主管和一线成员，保留原任务与成果。请为分工内缺少独立会话的成员各创建一个侧栏 Codex 会话，复用已有会话，绑定真实会话 ID，不用子代理。请向这些会话发送必要的派工、恢复和返工消息，按 dispatch 分批开工，逐级验收汇报。';
+      '。按当前会话的职责查看任务和直属成员的汇报。告诉我已验收的成果、遇到的问题和需要我决定的事项。不创建会话或启动任务。保存 cursor，收到新消息后再用 changes 查询变化。';
   return (
     <section className="settings-section">
       <ConnectionSetup />
+      <TeamSetup />
       <LiveStatus />
-      <h3>{data.demo ? '接入后，让 Codex 创建项目' : '接入后，让 Codex 查询当前项目'}</h3>
-      <CodeSnippet text={prompt} />
-      <h3>让独立会话协作</h3>
-      <p>确认分工后再发给项目负责人。发送下方指令会授权创建会话、发送任务消息和开始工作，可能消耗额度。</p>
-      <CodeSnippet text={collaborate} />
+      <h3>仅查询进度</h3>
+      <CodeSnippet text={query} />
       <h3>两种协作方式</h3>
       <p>
         <b>使用已有会话</b> 让当前 Codex 会话通过 agentoffice 查看分工、更新进度并提交成果。绑定会话 ID

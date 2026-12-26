@@ -440,6 +440,16 @@ class Store {
     }
     const p = this.#project(m.projectId, actor);
     check(this.#manages(actor, m) || actor.id === m.id, '仅负责人或成员本人可修改');
+    if (!create && has(a, 'expectedSessionId')) {
+      check(has(a, 'sessionId'), '指定 expectedSessionId 时请同时传入 sessionId');
+      const previous = session(a.expectedSessionId);
+      const bindingOnly = Object.keys(a).every((key) =>
+        ['memberId', 'actorId', 'sessionId', 'expectedSessionId'].includes(key),
+      );
+      // The lead and a newly created thread may register the same session concurrently.
+      if (bindingOnly && m.sessionId === session(a.sessionId)) return m;
+      check(m.sessionId === previous, '成员绑定的会话已变更，请重新查看团队，保留已有会话');
+    }
     const working = !create && this.#sql("SELECT 1 FROM packs WHERE assigneeId=? AND status='working'").get(m.id);
     if (!create && has(a, 'departmentId') && a.departmentId !== m.departmentId) {
       check(m.kind === 'worker', '负责人不能调岗');
