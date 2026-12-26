@@ -86,6 +86,8 @@ CREATE VIEW IF NOT EXISTS currentContext AS
 `;
 
 const reads = new Set(['list', 'snapshot', 'getPack', 'inbox', 'getLimits', 'context']);
+const workerOnly =
+  '任务只能交给一线成员（kind=worker）。项目负责人和部门主管只调度、检查和验收，不改代码、测试或素材。请复用一线成员，无人时先用 createMember 补岗。';
 const contextFields = 'id,projectId,departmentId,version,title,source,archived,actorId,updatedAt,revision';
 const labels = { projects: '项目', departments: '部门', members: '成员', packs: '任务', reports: '汇报' };
 const now = () => new Date().toISOString();
@@ -386,7 +388,9 @@ class Store {
         effort: 'high',
         sessionId: session(a.sessionId),
         status: 'idle',
-        description: '',
+        description: isRoot
+          ? '统筹项目、协调跨部门依赖、总体验收和汇报。发现问题交主管下派给一线成员，不直接修改交付物。'
+          : '向一线成员分派任务、验收和汇总。发现缺陷退回原执行人，不代修。',
       });
       this.#log(
         projectId,
@@ -618,6 +622,7 @@ class Store {
     }
     if (!create && has(a, 'status')) {
       m.status = option(a.status, ['idle', 'working', 'waiting', 'sleeping'], '成员状态');
+      check(m.kind === 'worker' || m.status !== 'working', workerOnly);
       check(!working || m.status === 'working', '成员正在执行任务，请先提交验收，或在无法继续时标记为受阻');
       if (m.status === 'working') this.#capacity(p, m.id);
     }
@@ -664,14 +669,26 @@ class Store {
     const p = this.#project(create ? a.projectId : w.projectId, actor);
     w.projectId = p.id;
     check(['todo', 'rework', 'blocked'].includes(w.status), '进行中、待验收和已验收的任务不可编辑');
-    if (!create) check(this.#manages(actor, this.#get('members', w.assigneeId, p.id)), '仅负责人可调整任务');
+    const previous = create ? null : this.#get('members', w.assigneeId, p.id);
+    // Only assignments from before the worker-only rule can need this transfer.
+    const legacy = previous && previous.kind !== 'worker';
+    if (previous)
+      check(this.#manages(actor, previous) || (legacy && actor.id === previous.id), '仅负责人可调整任务');
     const m = this.#get('members', create || has(a, 'assigneeId') ? a.assigneeId : w.assigneeId, p.id);
     // An editable pack with a previous submission is a returned assignment,
     // including when its author is temporarily blocked during corrections.
-    if (w.revision > 0 && w.assigneeId !== m.id) {
-      check(!actor && m.id !== w.reviewerId, '请将原任务退回原执行人修改，验收人不得接手');
-    }
+    if (!legacy && w.revision > 0) check(w.assigneeId === m.id, '请将原任务退回原执行人修改，验收人不得接手');
+    check(m.kind === 'worker', workerOnly);
     check(this.#manages(actor, m), '仅负责人可分派本部门任务');
+    if (legacy) {
+      // Release of a running slot must happen separately through blockPack.
+      // Preserve history, output, dependencies, revision and review feedback.
+      if (w.status === 'blocked' && w.reworkFeedback) {
+        w.feedback = w.reworkFeedback;
+        w.reworkFeedback = '';
+      }
+      w.status = w.revision ? 'rework' : 'todo';
+    }
     if (create || has(a, 'reviewerId') || w.assigneeId !== m.id) {
       w.reviewerId = a.reviewerId ? this.#get('members', a.reviewerId, p.id).id : this.#boss(m);
       check(w.reviewerId !== m.id, '执行人不能验收自己的任务');
@@ -684,7 +701,8 @@ class Store {
     if (has(a, 'dependsOn')) w.dependsOn = this.#dependencies(p, idList(a.dependsOn, '依赖'), w.id);
     w.updatedAt = modified(w.updatedAt);
     this.#save('packs', w, !create);
-    this.#log(p.id, (create ? '分配任务' : '调整任务') + '「' + w.title + '」 · ' + m.name, m.id, w.id);
+    const action = create ? '分配任务' : legacy ? previous.name + '移交任务' : '调整任务';
+    this.#log(p.id, action + '「' + w.title + '」 · ' + m.name, m.id, w.id);
     return w;
   }
   #transition(op, a, actor) {
@@ -697,7 +715,18 @@ class Store {
     check(!has(a, 'expectedStatus') || w.status === a.expectedStatus, '任务状态已变更');
     const reviewing = op === 'reviewPack';
     const who = reviewing ? w.reviewerId : m.id;
-    check(!actor || actor.id === who, reviewing ? '仅指定验收人可验收' : '仅执行人可操作任务');
+    check(
+      !actor || actor.id === who,
+      reviewing ? '仅指定验收人可验收' : '仅执行人可操作任务。项目负责人和主管请下派给一线成员，不代修。',
+    );
+    if (!reviewing && op !== 'blockPack' && m.kind !== 'worker') {
+      throw new Error(
+        workerOnly +
+          (w.status === 'working'
+            ? '旧任务安全停手后由原执行人用 blockPack 记录交接，再用 updatePack 将原任务移交一线成员。'
+            : '旧任务请用 updatePack 将原任务移交一线成员，保留已有成果。'),
+      );
+    }
     const title = '「' + w.title + '」';
     let event;
     if (op === 'startPack') {
@@ -766,7 +795,7 @@ class Store {
         '第 ' +
         w.revision +
         ' 版' +
-        (accept ? '通过验收' : '退回给「' + m.name + '」修改') +
+        (accept ? '通过验收' : m.kind === 'worker' ? '退回给「' + m.name + '」修改' : '退回，待移交一线成员修改') +
         (w.feedback ? ' · ' + w.feedback : '');
       const other = this.#sql(
         "SELECT status FROM packs WHERE assigneeId=? AND id<>? AND status IN ('working','review','blocked') ORDER BY status='working' DESC LIMIT 1",
@@ -800,6 +829,17 @@ class Store {
     this.#log(p.id, event, who, w.id);
     this.#save('packs', w, true);
     if (reviewing && w.status === 'rework') {
+      if (m.kind !== 'worker')
+        return {
+          ...w,
+          handoff: {
+            packId: w.id,
+            needsDelegation: true,
+            memberId: null,
+            sessionId: null,
+            next: '旧任务曾由管理者执行，禁止唤醒管理者返工。由负责人用 updatePack 将原任务移交一线成员，保留版本和复验要求。',
+          },
+        };
       return {
         ...w,
         handoff: {

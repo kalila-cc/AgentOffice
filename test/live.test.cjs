@@ -118,8 +118,10 @@ test('等待开工时发布新版，先完成旧请求再切换，不重复写�
     send(init);
     send(ready);
     const p = run('createProject', { name: '批次验证' });
-    const job = run('createPack', { projectId: p.id, assigneeId: p.leadId, title: '渲染', workload: 'heavy' });
-    const pending = send(call('startPack', { packId: job.id, actorId: p.leadId }, 30));
+    const dep = run('createDepartment', { projectId: p.id, name: '渲染部' });
+    const worker = run('createMember', { departmentId: dep.id, name: '测试', role: '渲染师' });
+    const job = run('createPack', { projectId: p.id, assigneeId: worker.id, title: '渲染', workload: 'heavy' });
+    const pending = send(call('startPack', { packId: job.id, actorId: worker.id }, 30));
     assert.ok(pending instanceof Promise);
     change('core/capacity.cjs', 'exports.capacity=()=>({maxHeavy:0,reason:"新版限制"});');
     const latest = live.publish();

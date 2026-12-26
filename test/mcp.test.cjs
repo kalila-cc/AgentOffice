@@ -149,6 +149,16 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     assert.equal(result.isError, false);
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual({ topic, title }, directory.topics[i]);
+    if (['project', 'department', 'review'].includes(topic)) {
+      assert.match(content, /一线成员/);
+      assert.match(content, /不直接改工程|不可亲自修|不代修/);
+      assert.doesNotMatch(content, /主管兼任|可自己执行|退回主管，/);
+    }
+    if (topic === 'review') {
+      assert.match(content, /公共模块/);
+      assert.match(content, /needsDelegation/);
+      assert.match(content, /已验收.*查重/);
+    }
     if (topic === 'all') assert.equal(content, doc);
     else {
       assert.ok(content.length > 0 && doc.includes(content));
@@ -190,14 +200,16 @@ function delayedStart(t, windows = 1) {
   t.after(() => rpc.close());
   const send = (data) => rpc.receive(JSON.stringify({ jsonrpc: '2.0', ...data }));
   send(init('2025-11-25'));
-  const project = db.call('createProject', { name: '并行验证', sessionId: 'old' });
+  const project = db.call('createProject', { name: '并行验证' });
+  const dep = db.call('createDepartment', { projectId: project.id, name: '制作' });
+  const worker = db.call('createMember', { departmentId: dep.id, name: '小雨', role: '渲染师', sessionId: 'old' });
   const pack = db.call('createPack', {
     projectId: project.id,
     title: '渲染',
-    assigneeId: project.leadId,
+    assigneeId: worker.id,
     workload: 'heavy',
   });
-  const args = { packId: pack.id, actorId: project.leadId };
+  const args = { packId: pack.id, actorId: worker.id };
   const start = () => send({ id: 1, method: 'tools/call', params: { name: 'startPack', arguments: args } });
   const status = () => db.call('getPack', { packId: pack.id }).status;
   return { db, rpc, args, send, start, status, checks: () => checks };
@@ -293,6 +305,12 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     });
     const projectId = p.id;
     const dept = await call('createDepartment', { projectId, name: '美术部', leadName: '乙', actorId: p.leadId });
+    for (const assigneeId of [p.leadId, dept.leadId]) {
+      const invalid = { projectId, assigneeId, title: '主管改一行', actorId: p.leadId };
+      assert.match(await call('createPack', invalid, true), /一线成员/);
+      assert.match(cli(['createPack', JSON.stringify(invalid)]).stderr, /一线成员/);
+    }
+    assert.match((await call('status', { projectId, memberId: dept.leadId })).delegation.rule, /禁止改/);
     const register = { departmentId: dept.id, role: '角色设计师', effort: 'xhigh', actorId: dept.leadId };
     const scope = { projectId, memberId: dept.leadId };
     const initial = await call('status', scope);
@@ -375,6 +393,8 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     // A heavy package in project A must prevent a new one in project B,
     // even when the two clients are separate processes.
     const p2 = await call('createProject', { name: '转码' });
+    const dep2 = await call('createDepartment', { projectId: p2.id, name: '视频' });
+    const encoder = await call('createMember', { departmentId: dep2.id, name: '丙', role: '转码' });
     const render = await call('createPack', {
       projectId,
       title: '整套渲染',
@@ -384,10 +404,10 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     await call('startPack', { packId: render.id, actorId: worker.id });
     const encode = cli([
       'createPack',
-      JSON.stringify({ projectId: p2.id, title: '视频转码', workload: 'heavy', assigneeId: p2.leadId }),
+      JSON.stringify({ projectId: p2.id, title: '视频转码', workload: 'heavy', assigneeId: encoder.id }),
     ]);
     assert.equal(encode.status, 0, encode.stderr);
-    const encodeArgs = { packId: JSON.parse(encode.stdout).id, actorId: p2.leadId };
+    const encodeArgs = { packId: JSON.parse(encode.stdout).id, actorId: encoder.id };
     const denied = cli(['startPack', JSON.stringify(encodeArgs)]);
     assert.equal(denied.status, 1);
     assert.match(denied.stderr, /暂时无法开始高负载任务/);

@@ -7,7 +7,7 @@ const { guide, topics } = require('./guide.cjs');
 // Pin the implementation to this release. The database itself stays lazy.
 const { Store } = require('../core/store.cjs');
 const instructions =
-  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
+  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -28,7 +28,7 @@ const pack = {
   title: str,
   description: text,
   criteria: text,
-  assigneeId: id,
+  assigneeId: { ...id, description: '只能填 kind=worker 的一线成员 ID，不能填项目负责人或主管的 leadId。' },
   reviewerId: id,
   dependsOn: ids,
   workload,
@@ -86,7 +86,7 @@ add(
 );
 add(
   'status',
-  '按 memberId 查询进度、共享上下文目录、直属汇报、待验收项和剩余名额。看 departments 了解一线人数，看 dispatch 选择本批成员，含休眠成员。ready 是全部候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条。保存 cursor。',
+  '按 memberId 查询进度、上下文、汇报、验收与名额。管理者先看 delegation，包括待移交的旧任务。按 departments 和 dispatch 选一线成员，含休眠成员。ready 是候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条，保存 cursor。',
   scope,
   ['projectId'],
   true,
@@ -120,7 +120,7 @@ add(
 );
 add(
   'createProject',
-  '先读 guide 的 project 章节。创建项目并登记负责人，返回 leadId。maxActive 限制同时工作人数，不限制团队规模。可传真实会话 ID。',
+  '先读 guide 的 project 章节。登记项目负责人，返回 leadId。负责人只规划、调度、验收、汇报，不改交付物。maxActive 限制同时工作人数，不限制团队规模。可传真实会话 ID。',
   { ...lead, ...cap },
   ['name'],
   false,
@@ -131,7 +131,7 @@ add('updateProject', '修改目标、并发上限或归档状态。', { projectI
 ]);
 add(
   'createDepartment',
-  '创建部门和主管，返回 leadId。按可并行的完整成果用 createMember 补齐一线成员，允许同岗多人。',
+  '创建部门和主管，返回 leadId。主管只派工、指导、验收和汇总，不能兼任执行。用 createMember 补齐一线成员，允许同岗多人。',
   { projectId: id, ...lead },
   ['projectId', 'name'],
   false,
@@ -148,7 +148,7 @@ add(
 );
 add(
   'updateMember',
-  '更新资料、调岗、休眠或绑定唯一会话。首次绑定传真实 sessionId 和 expectedSessionId 空字符串，避免覆盖已有会话。sessionId 传空字符串解绑。',
+  '更新资料、调岗、休眠或绑定唯一会话。改岗位名称不会改变 kind，管理者不能设为 working。首次绑定传真实 sessionId 和 expectedSessionId 空字符串，避免覆盖已有会话。sessionId 传空字符串解绑。',
   {
     memberId: id,
     ...member,
@@ -159,7 +159,7 @@ add(
 );
 add(
   'createPack',
-  '分配一项可独立验收的任务。criteria 填验收标准，dependsOn 填需要先通过验收的任务 ID。默认由直属负责人验收。',
+  '只给一线成员分配可独立验收的任务。集成、测试、公共模块和小修也要下派。先查重，待验收的缺陷用 reviewPack 退回。criteria 填验收标准，dependsOn 填前置任务 ID，默认由直属主管验收。',
   { projectId: id, ...pack, workload: { ...workload, default: 'normal' } },
   ['projectId', 'title', 'assigneeId'],
   false,
@@ -167,36 +167,37 @@ add(
 );
 add(
   'updatePack',
-  '修改任务内容、分工、依赖或负载等级。返工沿用原执行人，不得改派。省略 workload 时保留原值。',
+  '调整未开工任务、依赖或负载。仅可派给一线成员。一线返工不能改派。旧主管或项目负责人名下的任务安全停止后用原 packId 移交给一线成员，保留已有成果。',
   { packId: id, ...pack },
   ['packId', 'actorId'],
 );
 add(
   'startPack',
-  '申请开工、修改或恢复受阻任务。重活先标记 heavy。MCP 遇到短暂负载观察期会在本次请求内等待，最多两轮。仅成功后执行。失败则结束本轮，等负责人重新调度，不轮询。此调用不启动模型。',
+  '仅原一线执行人申请开工、修改或恢复受阻任务。重活先标记 heavy。MCP 遇到短暂负载观察期会在本次请求内等待，最多两轮。仅成功后执行。失败则结束本轮，等负责人重新调度，不轮询。此调用不启动模型。',
   { packId: id },
   ['packId', 'actorId'],
 );
 add(
   'progressPack',
-  '记录 0–99 的完成百分比，不会自动向上级汇报。',
+  '仅一线成员记录 0–99 的完成百分比，不会自动向上级汇报。',
   { packId: id, progress: int(0, 99), note: text },
   ['packId', 'actorId', 'progress'],
 );
-add('blockPack', '记录任务受阻的原因，释放执行名额。', { packId: id, reason: text }, [
-  'packId',
-  'actorId',
-  'reason',
-]);
+add(
+  'blockPack',
+  '记录任务受阻原因，释放名额。旧管理者任务先安全停手，记录交接内容后再用 updatePack 移交一线。',
+  { packId: id, reason: text },
+  ['packId', 'actorId', 'reason'],
+);
 add(
   'submitPack',
-  '提交成果位置及交付说明，转为待验收。',
+  '仅一线执行人提交成果位置及交付说明，转为待验收。',
   { packId: id, output: { type: 'string', maxLength: 60000 } },
   ['packId', 'actorId', 'output'],
 );
 add(
   'reviewPack',
-  '指定验收人核对 expectedRevision 后验收。发现问题必须传 accept=false 和 feedback，列出问题及复验标准。按 handoff 交回原执行人，等待新版，不代修、不另建任务。',
+  '指定验收人核对 expectedRevision 后验收。问题用 accept=false 和 feedback 写明复验标准。看 handoff，退回原一线成员。旧管理者任务改派一线。集成检查另发现的缺陷也应查重下派，不代修。',
   { packId: id, accept: bool, feedback: text, expectedRevision: version },
   ['packId', 'actorId', 'accept'],
 );

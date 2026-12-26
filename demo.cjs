@@ -74,7 +74,7 @@ module.exports = function populate(db) {
     return id;
   }
   const guide = pack(
-    art,
+    workers[0],
     '角色与场景风格规范',
     '统一首章的配色、视角和像素比例。',
     '提供色板、标准角色与场景样张。',
@@ -82,7 +82,7 @@ module.exports = function populate(db) {
     '已交付风格指南与标准色板。',
   );
   pack(
-    dev,
+    workers[3],
     '首章交互技术方案',
     '明确场景切换、角色控制、任务状态的接口。',
     '接口定义完整，客户端可以按说明接入并测试。',
@@ -90,7 +90,7 @@ module.exports = function populate(db) {
     '提交首章技术方案与事件清单。',
   );
   pack(
-    qa,
+    workers[6],
     '首章验收测试清单',
     '覆盖移动、战斗、存档和场景切换。',
     '各关键流程都有正常与异常测试用例。',
@@ -151,9 +151,9 @@ module.exports = function populate(db) {
     scene,
   ]);
   pack(
-    root,
-    '首章试玩版整体验收',
-    '确认美术、玩法和测试交付物齐备，再提交试玩版。',
+    workers[5],
+    '首章试玩版集成与交付',
+    '整合美术、玩法和测试成果，生成试玩版交给主管验收。',
     '关键流程通过，影响试玩的问题已修复，版本说明已整理。',
     0,
     '',

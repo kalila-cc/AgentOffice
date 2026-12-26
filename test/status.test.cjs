@@ -39,7 +39,9 @@ function team(t) {
 test('部门人数独立于开工上限，调度按人去重、优先已绑定成员并错开重活', (t) => {
   const { p, a, b, m, n, x, write, assign, status, projectId } = team(t);
   const empty = write('createDepartment', { projectId, name: '测试部' });
-  assign({ id: empty.leadId }, '主管亲自测试');
+  assert.throws(() => assign({ id: empty.leadId }, '主管亲自测试'), /一线成员/);
+  const tester = write('createMember', { departmentId: empty.id, name: '测试员', role: '测试' });
+  assign(tester, '测试');
   write('updateMember', { memberId: m.id, status: 'sleeping' });
   const one = assign(m, '动作一', { workload: 'heavy' });
   assign(m, '动作二');
@@ -47,14 +49,19 @@ test('部门人数独立于开工上限，调度按人去重、优先已绑定�
   const three = assign(x, '普通工作');
   const state = status(p.leadId);
   assert.equal(state.capacity.max, 3);
-  assert.equal(state.members.total, 7);
+  assert.equal(state.members.total, 8);
+  assert.match(state.delegation.rule, /仅一线成员/);
+  assert.equal(state.delegation.needsDelegation, undefined);
+  assert.equal(status(m.id).delegation, undefined);
+  const free = state.roles.items.flatMap((r) => r.freeIds);
+  assert.ok(free.every((id) => ![p.leadId, a.leadId, b.leadId, empty.leadId].includes(id)));
   assert.equal(state.ready.total, 5);
   assert.deepEqual(
     state.departments.items.map((d) => [d.workers, d.unbound, d.leadOpen]),
     [
       [2, 1, 0],
       [1, 1, 0],
-      [0, 1, 1],
+      [1, 2, 0],
     ],
   );
   assert.equal(state.members.items.find((i) => i.id === m.id).kind, 'worker');
@@ -85,10 +92,10 @@ test('两级验收均退回原执行人，排队优先返工，受阻后保留�
   const { p, a, m, n, write, assign, status, diff, start, submit } = team(t);
   for (const [reviewer, owner] of [
     [a.leadId, m.id],
-    [p.leadId, a.leadId],
+    [p.leadId, n.id],
   ]) {
     const regular = assign({ id: owner }, '其他计划');
-    const job = assign({ id: owner }, '检查交付');
+    const job = assign({ id: owner }, '检查交付', { reviewerId: reviewer });
     const packId = job.id;
     start(job);
     submit(job);
@@ -114,7 +121,10 @@ test('两级验收均退回原执行人，排队优先返工，受阻后保留�
     const blocked = write('blockPack', { packId, actorId: owner, reason: '缺少测试环境' });
     assert.equal(blocked.reworkFeedback, '补齐验收数据');
     assert.equal(blocked.feedback, '缺少测试环境');
-    assert.throws(() => write('updatePack', { packId, actorId: p.leadId, assigneeId: n.id }), /原执行人/);
+    assert.throws(
+      () => write('updatePack', { packId, actorId: p.leadId, assigneeId: owner === n.id ? m.id : n.id }),
+      /原执行人/,
+    );
     assert.equal(write('startPack', { packId, actorId: owner }).feedback, '补齐验收数据');
     submit(job);
     const done = write('reviewPack', { packId, actorId: reviewer, accept: true, expectedRevision: 2 });
@@ -122,6 +132,69 @@ test('两级验收均退回原执行人，排队优先返工，受阻后保留�
     assert.equal(done.assigneeId, owner);
     assert.equal(done.reworkFeedback, '');
   }
+});
+
+test('管理者不能认领任务、伪装岗位或绕过开工，旧任务仅在安全停手后移交', (t) => {
+  const { db, p, a, b, m, x, write, assign, status } = team(t);
+  for (const actorId of [p.leadId, a.leadId]) {
+    const packId = assign(m, '跨部门集成', { workload: 'heavy' }).id;
+    const args = { actorId, packId };
+    write('updateMember', { memberId: actorId, actorId, role: '工程师' });
+    assert.throws(() => write('updateMember', { memberId: actorId, actorId, status: 'working' }), /一线成员/);
+    assert.throws(() => write('updatePack', { ...args, assigneeId: actorId }), /一线成员/);
+    // Reproduce a pre-upgrade record without enabling a production bypass.
+    db.db.prepare('UPDATE packs SET assigneeId=? WHERE id=?').run(actorId, packId);
+    const before = status(actorId);
+    assert.ok(before.delegation.needsDelegation.items.some((row) => row.id === packId));
+    assert.ok(!before.ready.items.some((row) => row.id === packId));
+    assert.ok(!before.dispatch.some((row) => row.memberId === actorId));
+    assert.throws(() => write('startPack', args), /移交/);
+    assert.throws(() => write('startPack', { packId }), /移交/);
+    db.db.prepare("UPDATE packs SET status='working',progress=82 WHERE id=?").run(packId);
+    db.db.prepare("UPDATE members SET status='working' WHERE id=?").run(actorId);
+    assert.equal(status(actorId).capacity.heavy.active, 1);
+    assert.throws(() => write('progressPack', { ...args, progress: 90 }), /blockPack/);
+    assert.throws(() => write('submitPack', { ...args, output: '代修' }), /blockPack/);
+    assert.throws(() => write('updatePack', { ...args, assigneeId: m.id }), /不可编辑/);
+    write('blockPack', { ...args, reason: '已停手，保留成果' });
+    assert.equal(status(actorId).capacity.heavy.active, 0);
+    assert.throws(() => write('updatePack', { packId, actorId: b.leadId, assigneeId: x.id }), /仅负责人/);
+    if (actorId === a.leadId) assert.throws(() => write('updatePack', { ...args, assigneeId: x.id }), /本部门/);
+    const moved = write('updatePack', { ...args, assigneeId: m.id });
+    assert.equal(moved.id, packId);
+    assert.equal(moved.status, 'todo');
+    assert.equal(moved.progress, 82);
+    assert.equal(moved.reviewerId, a.leadId);
+    assert.equal(status(actorId).delegation.needsDelegation, undefined);
+    assert.equal(write('startPack', { packId, actorId: m.id }).status, 'working');
+    write('submitPack', { packId, actorId: m.id, output: '一线成果' });
+    write('reviewPack', { packId, actorId: a.leadId, accept: true });
+  }
+});
+
+test('旧版主管交付被退回后只允许下派一线，保留历史版本，之后锁定返工人', (t) => {
+  const { db, p, a, m, n, assign, status, write, start, submit } = team(t);
+  const item = assign(m, '旧主管交付');
+  const packId = item.id;
+  db.db
+    .prepare("UPDATE packs SET status='review',assigneeId=?,reviewerId=?,output='初稿',revision=1 WHERE id=?")
+    .run(a.leadId, p.leadId, packId);
+  const redo = write('reviewPack', { packId, actorId: p.leadId, accept: false, feedback: '补齐复验依据' });
+  assert.equal(redo.handoff.needsDelegation, true);
+  assert.equal(redo.handoff.memberId, null);
+  assert.equal(status(a.leadId).dispatch.length, 0);
+  const moved = write('updatePack', { packId, actorId: a.leadId, assigneeId: m.id, reviewerId: p.leadId });
+  assert.equal(moved.feedback, '补齐复验依据');
+  assert.equal(moved.output, '初稿');
+  assert.equal(moved.revision, 1);
+  assert.equal(status(a.leadId).dispatch[0].reason, 'rework');
+  assert.throws(() => write('updatePack', { packId, actorId: p.leadId, assigneeId: n.id }), /原执行人/);
+  start(item);
+  assert.equal(submit(item).revision, 2);
+  assert.equal(
+    write('reviewPack', { packId, actorId: p.leadId, accept: true, expectedRevision: 2 }).status,
+    'done',
+  );
 });
 
 test('负载恢复无需写项目事件，下次 changes 提示调度一次，避免重复通知', (t) => {

@@ -111,7 +111,7 @@ function buildStatus(raw, view, limit) {
     row.total++;
     row.open += workByMember.get(m.id) || 0;
     if (m.status === 'working') row.working++;
-    if (!workByMember.has(m.id) && (m.status === 'idle' || m.status === 'sleeping')) {
+    if (m.kind === 'worker' && !workByMember.has(m.id) && (m.status === 'idle' || m.status === 'sleeping')) {
       row.free++;
       if (row.freeIds.length < limit) row.freeIds.push(m.id);
     }
@@ -138,6 +138,7 @@ function buildStatus(raw, view, limit) {
     }
   }
   const working = [],
+    needsDelegation = [],
     blocked = [],
     unmet = [],
     ready = [],
@@ -145,6 +146,16 @@ function buildStatus(raw, view, limit) {
   for (const p of own) {
     if (p.status === 'done' || p.status === 'review') continue;
     const row = packSummary(p);
+    const legacy = byId.get(p.assigneeId).kind !== 'worker';
+    if (legacy) {
+      needsDelegation.push({
+        ...row,
+        next:
+          p.status === 'working'
+            ? '原负责人安全停手，用 blockPack 记录交接并释放名额，再用 updatePack 移交给一线成员。'
+            : '用 updatePack 将原任务移交给一线成员，保留已有成果和修改要求。',
+      });
+    }
     if (p.status === 'working') {
       working.push(row);
       continue;
@@ -165,6 +176,7 @@ function buildStatus(raw, view, limit) {
       blocked.push(row);
       continue;
     }
+    if (legacy) continue;
     if (missing.length) continue;
     let reason;
     if (project.archived) reason = '项目已归档';
@@ -231,10 +243,23 @@ function buildStatus(raw, view, limit) {
     review: {
       ...page(review, limit),
       ...(review.some((r) => r.forScope)
-        ? { onFailure: '仅指定验收人用 reviewPack 退回原执行人，写明问题和复验标准，不代修、不另开任务。' }
+        ? {
+            onFailure:
+              '仅指定验收人用 reviewPack 退回原任务，写明问题和复验标准。一线原执行人返工，旧管理者任务先移交一线，不代修。',
+          }
         : {}),
     },
     ready: page(ready, limit),
+    ...(scope.type !== 'personal'
+      ? {
+          delegation: {
+            rule: '仅一线成员可执行。项目负责人和部门主管只查阅、调度、运行现有检查和验收，禁止改源码、测试、配置或素材。',
+            onIssue:
+              '查重后交主管下派。待验收退回原一线成员，进行中补充给原会话，已验收后的新缺陷、公共模块和集成问题也交一线。详见 guide 的 review 章节。',
+            ...(needsDelegation.length ? { needsDelegation: page(needsDelegation, limit) } : {}),
+          },
+        }
+      : {}),
     dispatch,
     held: page(held, limit),
     reports,
@@ -257,7 +282,12 @@ function decisionView(store, args) {
   // A single flag in the opaque cursor lets the next natural wake detect it.
   const heavyHeld =
     raw.limits.activeHeavy >= raw.limits.maxHeavy &&
-    view.own.some((p) => p.workload === 'heavy' && ['todo', 'rework'].includes(p.status));
+    view.own.some(
+      (p) =>
+        p.workload === 'heavy' &&
+        ['todo', 'rework'].includes(p.status) &&
+        view.staff.some((m) => m.id === p.assigneeId && m.kind === 'worker'),
+    );
   // A worker receives project-wide notes and notes for the worker's own department
   // even if no task or report addressed to that worker has changed.
   const notes = (raw.context || []).filter(

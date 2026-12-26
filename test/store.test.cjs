@@ -25,6 +25,19 @@ function fixture(t, dbPath = ':memory:', capacity = fixed) {
   return { db, call, project, projectId, dept, c, d, pack, snapshot };
 }
 
+test('示例项目的所有交付物都由一线成员制作，主管验收', (t) => {
+  const db = new Store(':memory:', { capacity: fixed });
+  t.after(() => db.close());
+  require('../demo.cjs')(db);
+  const { members, packs } = db.call('snapshot', { projectId: db.call('list')[0].id });
+  const kinds = new Map(members.map((m) => [m.id, m.kind]));
+  assert.ok(packs.length > 0);
+  for (const item of packs) {
+    assert.equal(kinds.get(item.assigneeId), 'worker');
+    assert.equal(kinds.get(item.reviewerId), 'lead');
+  }
+});
+
 test('独立会话补位只允许首个绑定，重复登记不写事件，过期请求不能覆盖会话或资料', (t) => {
   const { call, c, d, dept, snapshot } = fixture(t);
   const args = { actorId: dept.leadId, memberId: c.id, expectedSessionId: '', sessionId: 'new-thread' };
@@ -92,8 +105,8 @@ test('任务分配与调岗保持负责人关系，依赖图不能循环，前�
     two = pack(d.id, { dependsOn: [one.id, one.id] }),
     three = pack(c.id, { dependsOn: [two.id] });
   assert.equal(one.reviewerId, dept.leadId);
-  assert.equal(pack(project.leadId).reviewerId, null);
-  assert.equal(pack(dept.leadId).reviewerId, project.leadId);
+  assert.throws(() => pack(project.leadId), /一线成员/);
+  assert.throws(() => pack(dept.leadId), /一线成员/);
   assert.deepEqual(two.dependsOn, [one.id]);
   assert.throws(() => call('updatePack', { packId: one.id, dependsOn: [three.id] }), /循环/);
   assert.throws(() => call('updatePack', { packId: one.id, dependsOn: [one.id] }), /依赖自身/);
@@ -251,6 +264,7 @@ test('跨项目及越权操作受限，归档状态保护数据', (t) => {
   const { call, projectId, project, dept, c, d, pack, snapshot } = fixture(t);
   const other = call('createProject', { name: '别的项目' });
   const another = call('createDepartment', { name: '别的部门', projectId: other.id });
+  const outsider = call('createMember', { departmentId: another.id, name: '外部', role: '制作' });
   const ownPack = pack();
   assert.deepEqual(call('list', { actorId: dept.leadId }), [project]);
   assert.throws(() => call('snapshot', { projectId, actorId: other.leadId }), /不属于/);
@@ -262,8 +276,7 @@ test('跨项目及越权操作受限，归档状态保护数据', (t) => {
   assert.throws(() => pack(c.id, { reviewerId: other.leadId }), /不属于/);
   assert.throws(() => pack(c.id, { actorId: c.id }), /仅负责人/);
   assert.throws(
-    () =>
-      call('createPack', { projectId: other.id, title: 'x', assigneeId: other.leadId, dependsOn: [ownPack.id] }),
+    () => call('createPack', { projectId: other.id, title: 'x', assigneeId: outsider.id, dependsOn: [ownPack.id] }),
     /不属于/,
   );
   call('updateProject', { projectId, archived: true });
@@ -364,7 +377,14 @@ test('跨项目、跨进程的重活限额原子生效，普通任务不受影�
   assert.deepEqual(call('getLimits'), { maxHeavy: 1, activeHeavy: 0 });
   const p2 = call('createProject', { name: '平行项目' });
   const w1 = pack(c.id, { workload: 'heavy' });
-  const w2 = call('createPack', { projectId: p2.id, assigneeId: p2.leadId, title: '批量导出', workload: 'heavy' });
+  const dep = call('createDepartment', { projectId: p2.id, name: '输出组' });
+  const exporter = call('createMember', { departmentId: dep.id, name: '导出专员', role: '制作' });
+  const w2 = call('createPack', {
+    projectId: p2.id,
+    assigneeId: exporter.id,
+    title: '批量导出',
+    workload: 'heavy',
+  });
   const light = pack(d.id);
   assert.equal(light.workload, 'normal');
   await raceStarts(file, w1, w2);

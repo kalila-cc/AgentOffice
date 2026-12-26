@@ -196,10 +196,12 @@ test('immediate delegation consumes grant even on failure, with no retries', asy
 test('global heavy slots span projects and normal work stays runnable', async (t) => {
   const { queue, cwd, packId, base, store, calls } = fixture(t, { noDependency: true });
   const other = store.call('createProject', { name: '另一项目' });
+  const dep = store.call('createDepartment', { projectId: other.id, name: '渲染部' });
+  const renderer = store.call('createMember', { departmentId: dep.id, name: 'A', role: '灯光' });
   const busy = store.call('createPack', {
     title: '重型渲染',
     projectId: other.id,
-    assigneeId: other.leadId,
+    assigneeId: renderer.id,
     workload: 'heavy',
   });
   store.call('startPack', { packId: busy.id });
