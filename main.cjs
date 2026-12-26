@@ -24,7 +24,10 @@ async function registration() {
       }
     });
   if (!node)
-    return { state: 'error', message: '未找到 Node.js。请安装 22.x（至少 22.16.0）或 24 及以上版本后重开应用。' };
+    return {
+      state: 'error',
+      message: '未找到 Node.js。请安装 22.x（至少 22.16.0）或 24 及以上版本后重开应用。',
+    };
   try {
     const { stdout } = await execFile(node, ['--no-warnings', setup, '--check', '--json'], {
       cwd: path.dirname(setup),
@@ -38,7 +41,7 @@ async function registration() {
   }
 }
 const base = path.dirname(defaultDbPath());
-let win, db, example, watcher, version;
+let win, db, example, watcher, version, activityExpiry;
 
 function reader() {
   if (db || !fs.existsSync(defaultDbPath())) return db;
@@ -60,7 +63,11 @@ const notify = (event) => {
 function demo() {
   if (example) return example;
   example = new Store(':memory:');
+  // Seed a static timeline, even when the user's machine is already busy.
+  // No example work is actually launched.
+  example.capacity = () => ({ maxHeavy: 6 });
   populate(example);
+  example.capacity = hw.capacity;
   example.db.exec('PRAGMA query_only=ON');
   return example;
 }
@@ -76,6 +83,10 @@ function load(projectId) {
     projectId: id === 'example' ? store.call('list')[0].id : id,
     includeLimits: true,
   });
+  clearTimeout(activityExpiry);
+  const expiry = Math.min(...snap.members.filter((m) => m.activity).map((m) => Date.parse(m.activity.expiresAt)));
+  if (Number.isFinite(expiry))
+    activityExpiry = setTimeout(() => notify(), Math.max(1, expiry - Date.now() + 10));
   return { ...snap, projects, demo: id === 'example' };
 }
 async function handle(action, arg) {
@@ -88,6 +99,9 @@ async function handle(action, arg) {
   }
   if (action === 'load') return load(arg.projectId);
   if (action === 'context') return (arg.demo ? demo() : db).call('context', arg.params);
+  if (action === 'heavyLog') {
+    return require('./bridge/tools.cjs').invoke(arg.demo ? demo() : db, 'heavyLog', arg.params);
+  }
   if (action === 'previewStatus') {
     return require('./bridge/tools.cjs').invoke(arg.demo ? demo() : db, 'status', arg.params);
   }
@@ -99,14 +113,14 @@ async function handle(action, arg) {
   }
   if (action === 'resources') {
     hw.probeGPU();
-    return (arg.demo ? demo() : db).call('getLimits');
+    return (arg.demo ? demo() : db).call('getLimits', { projectId: arg.projectId });
   }
   throw new Error('桌面端仅支持查看');
 }
 async function main() {
   hw.detectHardware();
   hw.probeGPU();
-  let last;
+  let last, lastContent;
   // Local SQLite version check only. No network calls and no model polling.
   watcher = setInterval(() => {
     try {
@@ -114,13 +128,29 @@ async function main() {
       const next = version?.get().data_version;
       if (next !== last) {
         last = next;
-        notify();
+        // Sampling advances SQLite's data_version too. Reload project views
+        // only for workflow events or changes to the admission log.
+        const content = db?.db.prepare("SELECT 1 FROM sqlite_master WHERE name='officePressure'").get()
+          ? db.db
+              .prepare(
+                `
+          SELECT (SELECT max(rowid) FROM events) event,
+            (SELECT max(seq) FROM heavyStarts) admission,
+            (SELECT count(*) FROM heavyStarts WHERE seq > (SELECT max(seq)-50 FROM heavyStarts)
+               AND samples IS NOT NULL) observed`,
+              )
+              .get()
+          : next;
+        const stamp = JSON.stringify(content);
+        if (lastContent !== stamp) notify();
+        lastContent = stamp;
       }
       hw.readCPU();
     } catch {}
   }, 1100);
   ipcMain.handle('office', async (e, action, payload) => {
-    if (e.sender !== win.webContents || e.senderFrame?.url !== page) return { ok: false, error: '请求来源无效' };
+    if (e.sender !== win.webContents || e.senderFrame?.url !== page)
+      return { ok: false, error: '请求来源无效' };
     try {
       return { ok: true, value: await handle(action, payload) };
     } catch (error) {
@@ -171,6 +201,7 @@ if (!app.requestSingleInstanceLock()) {
     });
   app.on('window-all-closed', () => {
     clearInterval(watcher);
+    clearTimeout(activityExpiry);
     db?.close();
     example?.close();
     app.quit();

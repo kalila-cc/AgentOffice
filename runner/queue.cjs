@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { projectCapacity, phaseHold, usesSlot } = require('../core/store.cjs');
 
 const changed = '任务、成员、共享上下文或授权范围已变更，请重新确认。';
 function applicableContext(snapshot, member) {
@@ -28,12 +29,13 @@ function authorizationStamp(snapshot, packId, cwd) {
   const { project, departments, members, packs } = snapshot;
   if (project.archived) throw new Error('项目已归档。');
   const pack = packs.find((p) => p.id === packId);
+  if (pack?.phase) throw new Error('分阶段任务需要由原执行人在独立会话中通过 MCP 交接。');
   if (!pack || !['todo', 'blocked', 'rework'].includes(pack.status)) throw new Error('该任务当前不能启动。');
   const identity = (memberId) => {
     if (!memberId) return null;
     const member = members.find((m) => m.id === memberId);
     if (!member) throw new Error('相关成员已不存在。');
-    const { status, ...details } = member;
+    const { status, activity, registeredStatus, ...details } = member;
     return details;
   };
   const member = identity(pack.assigneeId);
@@ -44,7 +46,7 @@ function authorizationStamp(snapshot, packId, cwd) {
     const { title, description, criteria, assigneeId, reviewerId, dependsOn, workload } = dependency;
     return { id, title, description, criteria, assigneeId, reviewerId, dependsOn, workload };
   });
-  const { maxActive, ...scope } = project;
+  const { maxActive, autoActive, ...scope } = project;
   const department = departments.find((d) => d.id === member.departmentId);
   const reviewer = identity(pack.reviewerId);
   const context = applicableContext(snapshot, member).map(({ id, version }) => [id, version]);
@@ -69,7 +71,8 @@ function createQueue({ store, runner, onChange = () => {} }) {
 
   function inspect(packId, cwd, prior, cycle) {
     const projectId = prior?.projectId || store.call('getPack', { packId }).projectId;
-    const snapshot = cycle?.projects.get(projectId) || store.call('snapshot', { projectId, executionOnly: true });
+    const snapshot =
+      cycle?.projects.get(projectId) || store.call('snapshot', { projectId, executionOnly: true });
     cycle?.projects.set(projectId, snapshot);
     const stamp = authorizationStamp(snapshot, packId, cwd);
     if (prior && stamp !== prior.stamp) throw new Error(changed);
@@ -81,21 +84,26 @@ function createQueue({ store, runner, onChange = () => {} }) {
       members.find((m) => m.id === memberId),
     );
 
-    const busy = new Set(members.filter((m) => m.status === 'working').map((m) => m.id));
+    const busy = new Set(members.filter(usesSlot).map((m) => m.id));
     for (const p of packs) if (p.status === 'working') busy.add(p.assigneeId);
     for (const job of inFlight.values()) if (job.projectId === projectId) busy.add(job.memberId);
     const remaining = pack.dependsOn.filter((id) => !packs.some((p) => p.id === id && p.status === 'done'));
     let reason = '';
     if (remaining.length) reason = '还需等待 ' + remaining.length + ' 项任务通过验收';
     else if (busy.has(memberId)) reason = '执行人正在处理其他任务';
-    else if (pack.workload === 'heavy') {
-      // Admission only: no sampling of running work and no forced termination.
-      // startPack rechecks the global limit inside its SQLite transaction.
+    else {
       const limits = cycle?.limits || store.call('getLimits');
       if (cycle) cycle.limits = limits;
-      if (limits.activeHeavy >= limits.maxHeavy) reason = limits.reason || '高负载任务已达上限';
+      const budget = projectCapacity(project, busy.size, limits);
+      if (phaseHold(pack, limits)) reason = phaseHold(pack, limits);
+      if (!budget.available)
+        reason =
+          !project.autoActive && busy.size >= project.maxActive
+            ? '项目工作人数已满，正在等待其他成员完成任务'
+            : budget.reason;
+      else if (pack.workload === 'heavy' && limits.activeHeavy >= limits.maxHeavy)
+        reason = limits.reason || '高负载任务已达上限';
     }
-    if (!reason && busy.size >= project.maxActive) reason = '项目工作人数已满，正在等待其他成员完成任务';
     return { packId, projectId, memberId, workload: pack.workload, title: pack.title, reason, cwd, stamp };
   }
 
@@ -141,7 +149,8 @@ function createQueue({ store, runner, onChange = () => {} }) {
 
   function enqueue(packId, cwd) {
     if (closed) throw new Error('排队功能已关闭，请重新打开应用。');
-    if (waiting.has(packId) || inFlight.has(packId)) throw new Error('这项任务已在排队或执行中，请勿重复提交。');
+    if (waiting.has(packId) || inFlight.has(packId))
+      throw new Error('这项任务已在排队或执行中，请勿重复提交。');
     const job = inspect(packId, cwd);
     if (!job.reason) {
       start(job);

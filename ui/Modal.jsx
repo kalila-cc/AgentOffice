@@ -1,14 +1,14 @@
 import React, { useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { X, ArrowRight } from '@phosphor-icons/react';
-import { useDesk, Status, Progress, CopyBtn, Person, BoxLink, time, IconButton } from './shared';
+import { useDesk, Status, Progress, CopyBtn, Person, BoxLink, time, IconButton, phaseNames } from './shared';
 
 function Detail({ p }) {
   const { data } = useDesk();
   return (
     <>
       <div className="flex items-center gap-3 mb-2">
-        <Status value={p.status} />
+        <Status value={p.status} task={p} />
         <span className="mono text-xs">{p.progress}%</span>
         <Progress value={p.progress} />
         <CopyBtn text={p.id} label="复制任务 ID" />
@@ -20,10 +20,28 @@ function Detail({ p }) {
         <span className="text-muted">验收人</span>
         <Person id={p.reviewerId} />
         <span className="ml-auto subtle">
-          {p.workload === 'heavy' ? '高负载 · ' : ''}
+          {p.workload === 'heavy' ? '高负载 · ' : p.phase ? '普通负载 · ' : ''}
           {p.revision ? '已提交第 ' + p.revision + ' 版' : '尚未提交'}
         </span>
       </div>
+      {p.phase && (
+        <div className="mb-5" data-testid="task-phases">
+          <div className="flex items-center gap-2 flex-wrap text-[13px]">
+            <b>任务阶段</b>
+            <span className="text-muted">{p.phases.indexOf(p.phase) + 1} / {p.phases.length}</span>
+          </div>
+          <ol className="flex gap-2 flex-wrap mt-2 items-center text-xs text-muted">
+            {p.phases.map((stage, i) => (
+              <li key={stage} className="inline-flex items-center gap-2">
+                {i > 0 && <ArrowRight size={12} aria-hidden />}
+                <span aria-current={p.phase === stage ? 'step' : undefined} className={p.phase === stage ? 'sample' : ''}>
+                  {phaseNames[stage]}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
       {p.feedback && (
         <div className={'note ' + (p.status !== 'done' ? 'warn' : '')}>
           <b>{p.status === 'blocked' ? '受阻原因' : '验收意见'}</b>

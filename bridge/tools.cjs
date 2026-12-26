@@ -5,12 +5,14 @@
 const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
 // Pin the implementation to this release. The database itself stays lazy.
-const { Store } = require('../core/store.cjs');
+const { Store, disciplines, phases, phaseSummary, activityKinds } = require('../core/store.cjs');
 const instructions =
-  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。创建会话用 snapshot 的 team 视图中 suggestedThreadTitle，成员名在前，避免用任务当标题。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
+  '建组前先读 guide 的 project 章节。含研发的项目必须读 engineering，设 hasDevelopment=true，配齐质量组和架构组，查 status.engineering。质量组接手自检后的功能验收，架构组审查工程设计和资源成本。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。开发岗默认 xhigh，勿沿用主管的 high。创建和继续会话时按成员 effort 显式传 thinking。创建会话用 snapshot 的 team 视图中 suggestedThreadTitle，成员名在前，避免用任务当标题。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。各会话主动同步本人的工作，执行用 startPack，验收前用 updateMember 登记 activity=review、packId 和 expectedRevision，协调或整理汇报用 coordinate 或 report。详见 guide 的 workflow 章节。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。混合负载先读 guide 的 workload 章节，用 phases 安排同一任务，执行人用 progressPack 切换，requiresStart=true 时重新申请。纯渲染、转码、批量生成、全量编译等重活标记 workload=heavy。只有 startPack 成功后才能执行任务，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
+const noteGuide = '给用户看，用 1–2 句短话，建议 32 字以内。只写成果和下一步，有问题先说影响。省略阶段、百分比、命令和日志。';
+const sentences = new Intl.Segmenter('zh-CN', { granularity: 'sentence' });
 const bool = { type: 'boolean' };
 const ids = { type: 'array', items: id, uniqueItems: true };
 const choice = (...options) => ({ type: 'string', enum: options });
@@ -18,12 +20,33 @@ const int = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const person = { name: str, description: text };
 const login = { sessionId: { type: 'string', maxLength: 256 } };
 const lead = { ...person, leadName: str, ...login };
-const cap = { maxActive: int(1, 100) };
-const member = { ...person, ...login, departmentId: id, role: str, effort: choice('medium', 'high', 'xhigh') };
+const cap = {
+  maxActive: { ...int(1, 100), description: '仅需手动限制时填写。新项目省略时根据整机持续负载自动调节。' },
+};
+const development = {
+  hasDevelopment: {
+    ...bool,
+    description: '项目是否包含软件研发。含研发填 true，按 guide 的 engineering 章节配齐质量组和架构组。不涉及研发填 false。更新时须传项目负责人的 actorId。',
+  },
+};
+const functionTag = {
+  discipline: {
+    ...choice(...disciplines),
+    description: '部门职能。development 研发，quality 质量组，architecture 架构组，other 其他。auto 仅按名称提示候选职能。设置时须传负责人的 actorId。',
+  },
+};
+const member = {
+  ...person, ...login, departmentId: id, role: str,
+  effort: {
+    ...choice('medium', 'high', 'xhigh'),
+    description: '登记建议推理强度。新建一线成员省略时默认 xhigh，开发岗沿用此值，勿照抄主管的 high。纯信息整理用 medium。质量组和架构组由负责人判断。另在 Codex 派工时传 thinking。',
+  },
+};
 const workload = {
   ...choice('normal', 'heavy'),
-  description: '渲染、视频转码、大批量素材生成、全量编译等高负载工作须设 heavy，受跨项目并发限制。',
+  description: '整项重活设 heavy。轻重混合的任务用 phases，当前 workload 随阶段变化。见 guide 的 workload 章节。',
 };
+const phase = choice(...Object.keys(phases));
 const pack = {
   title: str,
   description: text,
@@ -32,6 +55,10 @@ const pack = {
   reviewerId: id,
   dependsOn: ids,
   workload,
+  phases: {
+    type: 'array', items: phase, minItems: 1, uniqueItems: true,
+    description: '负责人指定同一任务的阶段顺序，不能重复。轻量 analysis、development、check、report，高负载 build、verify、benchmark。性能基准测试期间只并行 analysis 和 report。',
+  },
 };
 const pagination = { limit: int(1, 100), offset: int(0, Number.MAX_SAFE_INTEGER) };
 const tools = [];
@@ -47,7 +74,7 @@ function add(name, description, properties, required, readOnly = false, destruct
 add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
 add(
   'guide',
-  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、命名、复用和绑定用 sessions，主管用 department，一线成员用 worker，验收与返工用 review，共享规范用 context。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
+  '只读查阅 AI 协作指南。省略 topic 返回目录。建组读 project，含研发必读 engineering（质量组、架构组）。独立会话用 sessions，主管用 department，一线成员用 worker，分阶段负载与基准测试用 workload，验收与返工用 review，共享规范用 context。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
   { topic: choice(...topics) },
   [],
   true,
@@ -86,7 +113,7 @@ add(
 );
 add(
   'status',
-  '按 memberId 查询进度、上下文、汇报、验收与名额。管理者先看 delegation，包括待移交的旧任务。按 departments 和 dispatch 选一线成员，含休眠成员。ready 是候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条，保存 cursor。',
+  '按 memberId 查进度、上下文与验收。activities 是本人登记的验收、协调和汇报整理，review.onStart 说明如何开始验收。使用实时 capacity 判断并行人数和高负载余量，sampling 提供采样摘要。管理者先看 delegation，核对 checkEffort 后按 dispatch 的 thinking 派工。研发项目全局看 engineering，按同名指南补齐质量组和架构组。按 departments 和 dispatch 选一线成员，含休眠成员。ready 是候选，held 给出暂缓原因。phase 表示当前阶段，resumePhase 提示继续原任务。可传 departmentId。每类默认 8 条，保存 cursor。',
   scope,
   ['projectId'],
   true,
@@ -112,6 +139,13 @@ add(
   true,
 );
 add(
+  'heavyLog',
+  '只读查询高负载任务的启动记录。默认只列最终被拒的申请，onlyRejected=false 包含成功和观察期暂缓。按项目筛选，可指定 packId、memberId，默认最近 10 条。仅在排障时查询。',
+  { projectId: id, packId: id, memberId: id, onlyRejected: bool, ...pagination },
+  ['projectId'],
+  true,
+);
+add(
   'inbox',
   '查询指定成员尚未读取的汇报，最新优先，不改变已读状态。',
   { memberId: id, ...pagination },
@@ -120,27 +154,30 @@ add(
 );
 add(
   'createProject',
-  '先读 guide 的 project 章节。登记项目负责人，返回 leadId。负责人只规划、调度、验收、汇报，不改交付物。maxActive 限制同时工作人数，不限制团队规模。可传真实会话 ID。',
-  { ...lead, ...cap },
+  '先读 guide 的 project 章节。涉及软件研发时设 hasDevelopment=true，读 engineering 并单独安排质量组和架构组。登记项目负责人，返回 leadId。负责人不改交付物。默认省略 maxActive 自动调节并行人数，不限制团队规模。可传真实会话 ID。',
+  { ...lead, ...cap, ...development },
   ['name'],
   false,
   false,
 );
-add('updateProject', '修改目标、并发上限或归档状态。', { projectId: id, ...person, ...cap, archived: bool }, [
-  'projectId',
-]);
+add(
+  'updateProject',
+  '修改目标、研发标记、并发上限或归档状态。传 autoActive=true 恢复自动调节，传 maxActive 设人工上限。',
+  { projectId: id, ...person, ...cap, ...development, autoActive: bool, archived: bool },
+  ['projectId'],
+);
 add(
   'createDepartment',
-  '创建部门和主管，返回 leadId。主管只派工、指导、验收和汇总，不能兼任执行。用 createMember 补齐一线成员，允许同岗多人。',
-  { projectId: id, ...lead },
+  '创建部门和主管，返回 leadId。研发项目须有独立质量组和架构组，分别标记 discipline=quality、architecture，先核对能否复用已有部门。主管不兼任执行。用 createMember 补齐一线成员，允许同岗多人。',
+  { projectId: id, ...lead, ...functionTag },
   ['projectId', 'name'],
   false,
   false,
 );
-add('updateDepartment', '调整部门名称或职责。', { departmentId: id, ...person }, ['departmentId']);
+add('updateDepartment', '调整部门名称、职责或职能标记。', { departmentId: id, ...person, ...functionTag }, ['departmentId']);
 add(
   'createMember',
-  '为部门添加一线成员，同一岗位可有多人。独立会话一人一个，用真实 sessionId 绑定。整理信息用 medium，复杂任务用 xhigh。',
+  '为部门添加一线成员，同岗可多人。一人一个独立会话，用真实 sessionId 绑定。开发岗默认 xhigh，纯整理用 medium，质量与架构由负责人判断。创建和继续会话时按 effort 传 thinking。',
   member,
   ['departmentId', 'name', 'role'],
   false,
@@ -148,18 +185,23 @@ add(
 );
 add(
   'updateMember',
-  '更新资料、调岗、休眠或绑定唯一会话。改岗位名称不会改变 kind，管理者不能设为 working。首次绑定传真实 sessionId 和 expectedSessionId 空字符串，避免覆盖已有会话。sessionId 传空字符串解绑。',
+  '本人同步轻量工作，actorId 与 memberId 均填自己。开始验收用 activity=review 和 packId、expectedRevision。协调用 coordinate，整理汇报用 report。进展、暂停、完成携带 activityId，验收结论用 reviewPack 自动结束。正式任务用 startPack。也可单独修改资料，首次绑定传 sessionId 和空 expectedSessionId，解绑传空 sessionId。',
   {
     memberId: id,
     ...member,
     expectedSessionId: { ...login.sessionId, description: '仅在绑定与上次读取一致时更新。空字符串代表尚未绑定。' },
     status: choice('idle', 'working', 'waiting', 'sleeping'),
+    activity: { ...choice(...activityKinds), description: '本人开始 review、coordinate 或 report。用 progress 写进展，pause 暂停，finish 结束协调或整理。与资料和 status 分开调用。' },
+    activityId: { ...id, description: '更新或结束本次登记时传上次返回的 activity.id，避免误结束后一次工作。' },
+    packId: id,
+    expectedRevision: version,
+    note: { type: 'string', maxLength: 240, description: '更新进展时必填。' + noteGuide },
   },
   ['memberId'],
 );
 add(
   'createPack',
-  '只给一线成员分配可独立验收的任务。集成、测试、公共模块和小修也要下派。先查重，待验收的缺陷用 reviewPack 退回。criteria 填验收标准，dependsOn 填前置任务 ID，默认由直属主管验收。',
+  '只给一线成员分配可独立验收的任务。集成、测试、公共模块和小修也要下派。先查重。criteria 填验收标准，dependsOn 填前置任务 ID。轻重混合的任务用 phases 分阶段安排，见 guide 的 workload 章节。默认由直属主管验收，研发交付可指定质量组一线成员为 reviewerId，架构审查按里程碑独立安排，见 guide 的 engineering 章节。',
   { projectId: id, ...pack, workload: { ...workload, default: 'normal' } },
   ['projectId', 'title', 'assigneeId'],
   false,
@@ -167,20 +209,23 @@ add(
 );
 add(
   'updatePack',
-  '调整未开工任务、依赖或负载。仅可派给一线成员。一线返工不能改派。旧主管或项目负责人名下的任务安全停止后用原 packId 移交给一线成员，保留已有成果。',
+  '调整待开始、受阻或待修改的任务、依赖和阶段计划。已有重活可按 phases 安排先分析再构建，保留高负载阶段。仅可派给一线成员。一线返工不能改派。旧主管任务安全停手后用原 packId 移交，保留已有成果。',
   { packId: id, ...pack },
   ['packId', 'actorId'],
 );
 add(
   'startPack',
-  '仅原一线执行人申请开工、修改或恢复受阻任务。重活先标记 heavy。MCP 遇到短暂负载观察期会在本次请求内等待，最多两轮。仅成功后执行。失败则结束本轮，等负责人重新调度，不轮询。此调用不启动模型。',
-  { packId: id },
+  '原一线执行人按当前阶段申请启动、返工或恢复。分阶段任务传最新 expectedUpdatedAt。仅获准后执行当前阶段。遇启动观察期最多等两轮。失败结束本轮，等负责人调度，不轮询。此调用不启动模型。',
+  { packId: id, expectedUpdatedAt: id },
   ['packId', 'actorId'],
 );
 add(
   'progressPack',
-  '仅一线成员记录 0–99 的完成百分比，不会自动向上级汇报。',
-  { packId: id, progress: int(0, 99), note: text },
+  '一线执行人记录整个任务的 0–99 进度。项目概览展示 note，用 1–2 句说明进展。完成当前阶段后传 nextPhase 和最新 expectedUpdatedAt 交接。返回 working 才能继续，todo 或 rework 需重新获准 startPack。见 guide 的 workload 章节。',
+  { packId: id, progress: int(0, 99),
+    note: { ...text, description: noteGuide + '例如「安装包已生成。正在验证离线启动。」自检证据放在 submitPack.output。' },
+    nextPhase: phase, expectedUpdatedAt: id,
+    pauseAfterPhase: { ...bool, description: '交接后释放名额，等待负责人安排下一阶段。' } },
   ['packId', 'actorId', 'progress'],
 );
 add(
@@ -191,13 +236,13 @@ add(
 );
 add(
   'submitPack',
-  '仅一线执行人提交成果位置及交付说明，转为待验收。',
+  '仅一线执行人提交成果位置及交付说明，转为待验收。研发交付附版本、自检证据、复现入口与未覆盖项，供质量组独立复验。',
   { packId: id, output: { type: 'string', maxLength: 60000 } },
   ['packId', 'actorId', 'output'],
 );
 add(
   'reviewPack',
-  '指定验收人核对 expectedRevision 后验收。问题用 accept=false 和 feedback 写明复验标准。看 handoff，退回原一线成员。旧管理者任务改派一线。集成检查另发现的缺陷也应查重下派，不代修。',
+  '指定验收人先用 updateMember 登记 activity=review，核对 expectedRevision 后提交结论并自动结束登记。问题用 accept=false 和 feedback 写明复验标准。看 handoff，退回原一线成员。旧管理者任务改派一线。集成检查另发现的缺陷也应查重下派，不代修。',
   { packId: id, accept: bool, feedback: text, expectedRevision: version },
   ['packId', 'actorId', 'accept'],
 );
@@ -220,7 +265,7 @@ add('readReports', '批量将收件箱内已处理的汇报标为已读。', { p
 
 function validate(value, spec, key) {
   if (spec.type === 'array') {
-    if (!Array.isArray(value) || value.length < (spec.minItems ?? 0)) throw Error(key + ' 需要 ID 数组');
+    if (!Array.isArray(value) || value.length < (spec.minItems ?? 0)) throw Error(key + (key === 'phases' ? ' 需要阶段列表' : ' 需要 ID 数组'));
     const result = value.map((x) => validate(x, spec.items, key));
     if (new Set(result).size !== result.length) throw Error(key + ' 中不能重复');
     return result;
@@ -308,7 +353,7 @@ function snapshot(db, args) {
     case 'packs':
       if (packId) return packs[0];
       return page(
-        packs.map(({ id, title, status, progress, assigneeId, reviewerId, dependsOn, revision, workload }) => ({
+        packs.map(({ id, title, status, progress, assigneeId, reviewerId, dependsOn, revision, workload, ...rest }) => ({
           id,
           title,
           status,
@@ -318,6 +363,8 @@ function snapshot(db, args) {
           dependsOn,
           revision,
           workload,
+          ...(rest.reviewing && { reviewing: true }),
+          ...phaseSummary({ ...rest, status }),
         })),
         args,
       );
@@ -340,7 +387,7 @@ function snapshot(db, args) {
   }
 }
 
-function invoke(db, name, params = {}) {
+function invoke(db, name, params = {}, source = 'mcp') {
   const spec = tools.find((t) => t.name === name)?.inputSchema;
   if (!spec) throw Error('未知操作 ' + name);
   if (!params || typeof params !== 'object' || Array.isArray(params)) throw Error('参数应为 JSON 对象');
@@ -352,11 +399,31 @@ function invoke(db, name, params = {}) {
   for (const key of spec.required) {
     if (!Object.hasOwn(args, key) || args[key] === '') throw Error('缺少必填项 ' + key);
   }
+  if (name !== 'createProject' && ('hasDevelopment' in args || 'discipline' in args) && !args.actorId)
+    throw Error('设置研发标记或部门职能时请传负责人的 actorId');
+  if ('autoActive' in args && !args.actorId) throw Error('更改并行模式时请传项目负责人的 actorId');
+  if ('phases' in args && !args.actorId) throw Error('设置阶段计划时请传负责人的 actorId');
+  if (name === 'updateMember' && !args.activity && ['activityId', 'packId', 'expectedRevision', 'note'].some((k) => k in args))
+    throw Error('同步成员工作时请传 activity');
   if (name === 'guide') return guide(args.topic);
   if (name === 'status' || name === 'changes') return decisionView(db, args);
   if (name === 'snapshot') return snapshot(db, args);
   if (name === 'inbox') return page(db.call('inbox', { memberId: args.memberId }), args);
-  return db.call(name, args);
+  if (name === 'startPack') return db.call(name, { ...args, source });
+  if ((name === 'createMember' || name === 'updateMember') && args.effort && args.effort !== 'xhigh') {
+    const member = db.call(name, args);
+    if (member.kind === 'worker')
+      return { ...member, effortHint: '如为一线开发岗，请核对是否有意覆盖 xhigh。纯整理可用 medium，质量与架构由负责人判断。登记不会自动调整外部会话。' };
+    return member;
+  }
+  const result = db.call(name, args);
+  // Clients may have cached an older tool description. Never reject or retry a saved update for style.
+  const { note } = args;
+  const savedNote = name === 'progressPack' || (name === 'updateMember' && result.activity?.note === note);
+  if (note && savedNote &&
+      (Array.from(note).length > 32 || Array.from(sentences.segment(note)).filter((s) => s.segment.trim()).length > 2))
+    return { ...result, noteHint: '本次已保存，无需重发。下次 note ' + noteGuide };
+  return result;
 }
 // Guide requests and argument validation must work without a project database.
 function lazyStore() {

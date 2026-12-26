@@ -61,7 +61,7 @@ if (installed.revision() !== live.published()) throw Error('MCP 文件复制不�
 live.writeMarker(path.join(app, 'bridge/release.sha256'), live.published());
 fs.cpSync(path.join(root, 'dist'), path.join(app, 'dist'), { recursive: true });
 for (const doc of ['README.md', 'README.ai.md']) copy(path.join(root, doc), path.join(out, doc));
-for (const image of ['team.png', 'board.png']) {
+for (const image of ['team.png', 'team-dark.png', 'board.png', 'appearance.png']) {
   const source = path.join(root, 'docs', image);
   if (fs.existsSync(source)) copy(source, path.join(out, 'docs', image));
 }

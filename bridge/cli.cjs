@@ -36,7 +36,7 @@ function main([op, input, ...extra]) {
   }
   const db = lazyStore();
   try {
-    console.log(JSON.stringify(invoke(db, op, params), null, 2));
+    console.log(JSON.stringify(invoke(db, op, params, 'cli'), null, 2));
   } finally {
     db.close();
   }

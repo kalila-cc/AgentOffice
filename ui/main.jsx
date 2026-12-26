@@ -15,8 +15,9 @@ import '@fontsource/geist-mono/latin-400.css';
 import './style.css';
 import { Context, Logo, labels, IconButton } from './shared';
 import ThemeSwitch from './ThemeSwitch';
+import AccentPicker from './AccentPicker';
 import Finder from './Finder';
-import Org from './Org';
+import Org, { ProjectPulse } from './Org';
 const Pages = React.lazy(() => import('./Pages'));
 const Modal = React.lazy(() => import('./Modal'));
 const api = window.office.call;
@@ -30,7 +31,8 @@ function App() {
     [finding, find] = useState(false),
     [cfg, setCfg] = useState({}),
     [error, setError] = useState(''),
-    [focusDept, focus] = useState('');
+    [selectedDept, focus] = useState(''),
+    [orgViews] = useState(() => new Map());
   const current = useRef(localStorage.getItem('office-project') || ''),
     tick = useRef(0),
     timer = useRef();
@@ -100,6 +102,7 @@ function App() {
       </div>
     );
   const { project, departments, members, packs, demo, reports } = data;
+  const focusDept = page === 'org' && departments.some((d) => d.id === selectedDept) ? selectedDept : '';
   const byId = Object.fromEntries(members.map((x) => [x.id, x]));
   const unread = reports.filter((r) => !r.read && !r.toId).length;
   const reviews = packs.filter((p) => p.status === 'review').length;
@@ -107,7 +110,7 @@ function App() {
   function nav(p, dept = '') {
     setPage(p);
     viewTask('');
-    focus(dept);
+    if (p === 'org') focus(dept);
     select('');
   }
   function go(id) {
@@ -131,7 +134,7 @@ function App() {
         title={label}
         aria-current={active ? 'page' : undefined}
         className={'navlink ' + (active ? 'active' : '')}
-        onClick={() => nav(k)}
+        onClick={() => nav(k, k === 'org' ? selectedDept : '')}
       >
         {active && <motion.i layoutId="nav" transition={{ type: 'spring', stiffness: 340, damping: 33 }} />}
         <I size={22} weight={active ? 'duotone' : 'regular'} />
@@ -179,6 +182,7 @@ function App() {
                 搜索<kbd>Ctrl K</kbd>
               </button>
               <ThemeSwitch theme={theme} onChange={setTheme} />
+              <AccentPicker />
               <IconButton
                 icon={ArrowClockwise}
                 label="刷新项目数据"
@@ -223,9 +227,10 @@ function App() {
                   全部部门
                 </button>
               )}
+              {page === 'org' && <ProjectPulse />}
             </div>
             {page === 'org' ? (
-              <Org key={project.id + focusDept} />
+              <Org key={project.id + focusDept} views={orgViews} />
             ) : (
               <React.Suspense
                 fallback={

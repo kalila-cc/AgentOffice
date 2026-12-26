@@ -5,7 +5,57 @@ const { randomUUID } = require('node:crypto');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { capacity: defaultCapacity } = require('./capacity.cjs');
+const { capacity: defaultCapacity, observePressure, point } = require('./capacity.cjs');
+// Private state travels with the existing MCP retry guards, never via JSON.
+const admission = Symbol('heavy admission');
+const historyLimit = 2000;
+const disciplines = ['auto', 'development', 'quality', 'architecture', 'other'];
+const activityLabels = { review: '验收中', coordinate: '协调中', report: '整理汇报' };
+const activityKinds = [...Object.keys(activityLabels), 'progress', 'pause', 'finish'];
+// Coordination is visible on the organization chart without using a worker slot.
+const usesSlot = (m) => m.status === 'working' && (!m.activity || m.kind === 'worker');
+const phases = {
+  analysis: '只读分析', development: '开发', check: '轻量自检', build: '构建',
+  verify: '高负载验证', benchmark: '性能基准测试', report: '整理结果',
+};
+const heavyPhase = (phase) => ['build', 'verify', 'benchmark'].includes(phase);
+const quietPhase = (phase) => phase === 'analysis' || phase === 'report';
+function phaseHold(pack, limits) {
+  if (limits.benchmarkActive && !quietPhase(pack.phase)) return '性能基准测试进行中，仅允许只读分析和整理结果';
+  if (pack.phase === 'benchmark' && limits.interfering) return '等待其他开发、构建或验证结束，再做性能基准测试';
+  return '';
+}
+function phaseSummary(w) {
+  if (!w.phase) return {};
+  const i = w.phases.indexOf(w.phase);
+  return {
+    phase: w.phase, nextPhase: w.phases[i + 1] ?? null, updatedAt: w.updatedAt,
+    ...(i > 0 && ['todo','rework'].includes(w.status) && { resumePhase: true }),
+  };
+}
+function enterPhase(w, phase) {
+  w.phase = phase;
+  w.workload = heavyPhase(phase) ? 'heavy' : 'normal';
+}
+
+function projectCapacity(project, active, limits) {
+  const shared = limits?.workers;
+  const auto = !!project.autoActive;
+  const available = Math.max(
+    0,
+    Math.min(auto && shared ? Infinity : project.maxActive - active, shared?.available ?? Infinity),
+  );
+  const capped = !auto && active >= project.maxActive;
+  return {
+    active,
+    max: active + available,
+    available,
+    mode: auto ? 'auto' : 'manual',
+    ...(!auto && { manual: project.maxActive }),
+    ...(shared && { machineActive: shared.active, machineMax: shared.max }),
+    ...(!available && { reason: capped || !shared ? '已达到项目同时工作人数上限' : shared.reason }),
+  };
+}
 
 function defaultDbPath() {
   const root =
@@ -24,6 +74,10 @@ CREATE TABLE IF NOT EXISTS officeLimits(
   lastHeavyAt INTEGER NOT NULL DEFAULT 0
 ) STRICT;`;
 const schema = `
+CREATE TABLE IF NOT EXISTS officePressure(
+  id INTEGER PRIMARY KEY CHECK(id=1), at INTEGER NOT NULL, samples TEXT NOT NULL
+) STRICT;
+INSERT OR IGNORE INTO officePressure VALUES(1,0,'[]');
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
   leadId TEXT NOT NULL REFERENCES members(id) DEFERRABLE INITIALLY DEFERRED,
@@ -58,6 +112,13 @@ CREATE TABLE IF NOT EXISTS packs(
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS single_work ON packs(assigneeId) WHERE status='working';
 CREATE INDEX IF NOT EXISTS pack_project ON packs(projectId);
+CREATE TABLE IF NOT EXISTS memberActivities(
+  memberId TEXT PRIMARY KEY REFERENCES members(id), id TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL CHECK(kind IN ('review','coordinate','report')),
+  packId TEXT REFERENCES packs(id), revision INTEGER, note TEXT NOT NULL,
+  startedAt TEXT NOT NULL, updatedAt TEXT NOT NULL, expiresAt TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS active_review ON memberActivities(packId) WHERE packId IS NOT NULL;
 CREATE TABLE IF NOT EXISTS reports(
   id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
   fromId TEXT NOT NULL REFERENCES members(id), toId TEXT REFERENCES members(id),
@@ -71,6 +132,13 @@ CREATE TABLE IF NOT EXISTS events(
   text TEXT NOT NULL, createdAt TEXT NOT NULL, packId TEXT REFERENCES packs(id), memberId TEXT REFERENCES members(id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS event_project ON events(projectId);
+CREATE TABLE IF NOT EXISTS heavyStarts(
+  seq INTEGER PRIMARY KEY, requestId TEXT UNIQUE NOT NULL, projectId TEXT NOT NULL,
+  packId TEXT NOT NULL, memberId TEXT NOT NULL, outcome TEXT NOT NULL,
+  checkedAt TEXT NOT NULL, details TEXT NOT NULL, samples TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS starts_project ON heavyStarts(projectId,seq);
+CREATE INDEX IF NOT EXISTS starts_pack ON heavyStarts(projectId,packId,outcome,seq);
 CREATE TABLE IF NOT EXISTS contextVersions(
   revision INTEGER PRIMARY KEY, id TEXT NOT NULL, projectId TEXT NOT NULL REFERENCES projects(id),
   departmentId TEXT REFERENCES departments(id), version INTEGER NOT NULL,
@@ -85,7 +153,7 @@ CREATE VIEW IF NOT EXISTS currentContext AS
   );
 `;
 
-const reads = new Set(['list', 'snapshot', 'getPack', 'inbox', 'getLimits', 'context']);
+const reads = new Set(['list', 'snapshot', 'getPack', 'inbox', 'getLimits', 'context', 'heavyLog']);
 const workerOnly =
   '任务只能交给一线成员（kind=worker）。项目负责人和部门主管只调度、检查和验收，不改代码、测试或素材。请复用一线成员，无人时先用 createMember 补岗。';
 const contextFields = 'id,projectId,departmentId,version,title,source,archived,actorId,updatedAt,revision';
@@ -127,9 +195,18 @@ function idList(v, name) {
 function decode(row) {
   if (!row) return null;
   const obj = { ...row };
+  // An unset flag lets older projects receive suggestions without classifying them permanently.
+  if (obj.hasDevelopment === null) delete obj.hasDevelopment;
+  else if ('hasDevelopment' in obj) obj.hasDevelopment = !!obj.hasDevelopment;
+  if ('maxActive' in obj) obj.autoActive = obj.autoActive == null ? obj.maxActive === 4 : !!obj.autoActive;
   if ('archived' in obj) obj.archived = !!obj.archived;
   if ('read' in obj) obj.read = !!obj.read;
   if ('dependsOn' in obj) obj.dependsOn = JSON.parse(obj.dependsOn);
+  if (obj.phases) obj.phases = JSON.parse(obj.phases);
+  else if ('phases' in obj) {
+    delete obj.phases;
+    delete obj.phase;
+  }
   return obj;
 }
 const encode = (v) => (Array.isArray(v) ? JSON.stringify(v) : typeof v === 'boolean' ? Number(v) : v);
@@ -138,9 +215,13 @@ class Store {
   constructor(file = defaultDbPath(), { capacity, readOnly = false } = {}) {
     if (!readOnly && file !== ':memory:') mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     this.capacity = capacity || defaultCapacity;
+    this.useSensor = !capacity && !!point;
+    this.shareSensor = this.useSensor && file !== ':memory:';
+    this.samples = [];
     this.readOnly = readOnly;
     const db = (this.db = new DatabaseSync(file, { readOnly }));
     this.statements = new Map();
+    this.observations = new Map();
     try {
       db.exec('PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;');
       if (readOnly) {
@@ -158,6 +239,16 @@ class Store {
         }
       }
       db.exec('BEGIN IMMEDIATE;' + schema + limitsSchema);
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='hasDevelopment'").get())
+        db.exec('ALTER TABLE projects ADD COLUMN hasDevelopment INTEGER CHECK(hasDevelopment IN (0,1))');
+      // Old releases did not distinguish the default of four from an explicit four.
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='autoActive'").get())
+        db.exec('ALTER TABLE projects ADD COLUMN autoActive INTEGER CHECK(autoActive IN (0,1))');
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('departments') WHERE name='discipline'").get())
+        db.exec(
+          "ALTER TABLE departments ADD COLUMN discipline TEXT NOT NULL DEFAULT 'auto' " +
+            "CHECK(discipline IN ('" + disciplines.join("','") + "'))",
+        );
       // A previous release stored no workload. Serialize this migration with all writers.
       const columns = db
         .prepare('PRAGMA table_info(packs)')
@@ -171,6 +262,8 @@ class Store {
       if (!columns.includes('reworkFeedback')) {
         db.exec("ALTER TABLE packs ADD COLUMN reworkFeedback TEXT NOT NULL DEFAULT ''");
       }
+      if (!columns.includes('phases')) db.exec('ALTER TABLE packs ADD COLUMN phases TEXT');
+      if (!columns.includes('phase')) db.exec('ALTER TABLE packs ADD COLUMN phase TEXT');
       // The first fixed-limit schema defaulted to 1 and did not accept 0 (automatic).
       if (
         !db
@@ -195,6 +288,9 @@ class Store {
     }
   }
   close() {
+    clearTimeout(this.nextSample);
+    clearInterval(this.observer);
+    this.observations.clear();
     this.statements.clear();
     if (this.db.isOpen) this.db.close();
   }
@@ -227,6 +323,151 @@ class Store {
   #log(projectId, text, memberId = null, packId = null) {
     this.#save('events', { id: randomUUID(), projectId, text, createdAt: now(), packId, memberId });
   }
+  #recordAdmission(trace, outcome) {
+    const { requestId, projectId, packId, memberId, ...details } = trace;
+    const last = details.checks.at(-1);
+    if (!last) return;
+    try {
+      if (outcome === 'rejected') {
+        // Count all projects in limits, but only identify work from this one.
+        details.running = this.#all(
+          "SELECT id,title,assigneeId FROM packs WHERE projectId=? AND status='working' AND workload='heavy' LIMIT 16",
+          projectId,
+        );
+      }
+      // Order by the final check, even when a newer request for the same
+      // pack was rejected while an earlier request was waiting.
+      this.#sql(
+        `INSERT INTO heavyStarts(requestId,projectId,packId,memberId,outcome,checkedAt,details)
+         VALUES(?,?,?,?,?,?,?) ON CONFLICT(requestId) DO UPDATE SET
+         seq=excluded.seq,outcome=excluded.outcome,checkedAt=excluded.checkedAt,details=excluded.details`,
+      ).run(requestId, projectId, packId, memberId, outcome, last.at, JSON.stringify(details));
+      if (details.checks.length === 1)
+        this.#sql(
+          'DELETE FROM heavyStarts WHERE projectId=? AND seq <= (SELECT seq FROM heavyStarts WHERE projectId=? ORDER BY seq DESC LIMIT 1 OFFSET ?)',
+        ).run(projectId, projectId, historyLimit);
+    } catch (error) {
+      // Logging is best effort. Do not turn an accepted start into a rejection.
+      console.error('高负载任务启动记录写入失败', error.code);
+    }
+  }
+  #observe(requestId) {
+    // A single bounded local sampler per connection. No polls of the model,
+    // changes to admission decisions, or timers keeping a CLI process alive.
+    if (!this.observations.size) {
+      const sample = observePressure();
+      this.observer = setInterval(() => {
+        try {
+          const point = sample();
+          for (const [id, series] of this.observations) {
+            if (!series) {
+              // A second rejection came midway through this sampling window.
+              this.observations.set(id, []);
+              continue;
+            }
+            series.push(point);
+            if (series.length < 6) continue;
+            this.observations.delete(id);
+            this.#sql('UPDATE heavyStarts SET samples=? WHERE requestId=?').run(JSON.stringify(series), id);
+          }
+        } catch (error) {
+          this.observations.clear();
+          console.error('负载复测记录写入失败', error.code);
+        }
+        if (!this.observations.size) clearInterval(this.observer);
+      }, 1000).unref();
+    }
+    this.observations.set(requestId, this.observations.size ? null : []);
+  }
+  #heavyLog(a, actor) {
+    const p = this.#project(a.projectId, actor, false);
+    const limit = num(a.limit ?? 10, '每页条数', 1, 100);
+    const offset = num(a.offset ?? 0, '偏移量', 0, Number.MAX_SAFE_INTEGER);
+    const rejected = bool(a.onlyRejected ?? true, '只查拒绝');
+    const filters = ['h.projectId=?'],
+      params = [p.id];
+    if (a.packId) {
+      filters.push('h.packId=?');
+      params.push(this.#get('packs', a.packId, p.id).id);
+    }
+    if (a.memberId) {
+      filters.push('h.memberId=?');
+      params.push(this.#get('members', a.memberId, p.id).id);
+    }
+    const where = filters.join(' AND ');
+    // The read-only desktop may open an older DB before a writer migrates it.
+    if (!this.#sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='heavyStarts'").get())
+      return { total: 0, offset, counts: {}, items: [] };
+    const counts = Object.fromEntries(
+      this.#all(
+        'SELECT outcome,count(*) n FROM heavyStarts h WHERE ' + where + ' GROUP BY outcome',
+        ...params,
+      ).map((row) => [row.outcome, row.n]),
+    );
+    const total = rejected ? counts.rejected || 0 : Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const items = this.#all(
+      `SELECT h.requestId,h.projectId,h.packId,h.memberId,h.outcome,h.checkedAt,h.details,h.samples,
+        CASE WHEN h.outcome='rejected' THEN
+          (SELECT s.checkedAt FROM heavyStarts s WHERE s.projectId=h.projectId AND s.packId=h.packId
+           AND s.seq>h.seq AND s.outcome='started' ORDER BY s.seq LIMIT 1)
+        END nextStartedAt FROM heavyStarts h WHERE ` +
+        where +
+        (rejected ? " AND h.outcome='rejected'" : '') +
+        ' ORDER BY h.seq DESC LIMIT ? OFFSET ?',
+      ...params,
+      limit,
+      offset,
+    ).map(({ details, samples, ...row }) => ({
+      ...row,
+      ...JSON.parse(details),
+      samples: samples ? JSON.parse(samples) : [],
+      ...(row.nextStartedAt && { untilStartMs: Date.parse(row.nextStartedAt) - Date.parse(row.checkedAt) }),
+    }));
+    return { total, offset, counts, items };
+  }
+  #readSamples() {
+    if (
+      !this.shareSensor ||
+      (this.readOnly && !this.#sql("SELECT 1 FROM sqlite_master WHERE name='officePressure'").get())
+    )
+      return;
+    const row = this.#sql('SELECT at,samples FROM officePressure WHERE id=1').get();
+    if (row && row.at > (this.samples.at(-1)?.at || 0) && row.at <= Date.now()) {
+      this.samples = JSON.parse(row.samples);
+    }
+    return row?.at || 0;
+  }
+  #sample(cold) {
+    const next = point(cold);
+    this.samples = [
+      ...this.samples.filter((s) => next.at >= s.at && next.at - s.at <= 14000).slice(-5),
+      next,
+    ];
+  }
+  #scheduleSample() {
+    if (!this.shareSensor || this.readOnly || this.nextSample) return;
+    // Only one client publishes each window. A new connection can take over
+    // if the previous one closes. No model calls, project events or open handles.
+    this.nextSample = setTimeout(() => {
+      this.nextSample = null;
+      try {
+        if (!this.#activeCount()) return;
+        const previous = this.#readSamples();
+        const age = Date.now() - previous;
+        if (age >= 0 && age < 1700) return;
+        this.#sample(false);
+        const at = this.samples.at(-1).at;
+        const written = this.#sql('UPDATE officePressure SET at=?,samples=? WHERE id=1 AND at=?').run(
+          at,
+          JSON.stringify(this.samples),
+          previous,
+        );
+        if (written.changes) this.#scheduleSample();
+      } catch (e) {
+        console.error('整机采样暂时不可用', e.code);
+      }
+    }, 2000).unref();
+  }
   // Keep actor checks, transition guards, event insertion and writes in one transaction.
   // A snapshot also has a read transaction so clients never observe mixed revisions.
   call(op, args = {}) {
@@ -234,13 +475,48 @@ class Store {
     check(typeof op === 'string' && args && typeof args === 'object' && !Array.isArray(args), '操作参数无效');
     const write = !reads.has(op);
     check(!this.readOnly || !write, '桌面端仅支持查看');
+    if (op === 'startPack') args = { ...args };
+    if (
+      this.useSensor &&
+      (op === 'startPack' ||
+        op === 'getLimits' ||
+        op === 'setLimits' ||
+        (op === 'snapshot' && args.includeLimits) ||
+        (op === 'updateMember' && (args.status === 'working' || args.activity === 'review' || args.activity === 'report')))
+    ) {
+      this.#readSamples();
+      const age = Date.now() - (this.samples.at(-1)?.at || 0);
+      if (age < 0 || age > 2400) this.#sample(true);
+      this.#scheduleSample();
+    }
     try {
       this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      // Keep the writer lock until the failed decision is recorded. No other
+      // process can start the same pack between the rollback and the log.
+      if (op === 'startPack') this.db.exec('SAVEPOINT beforeStart');
       const actor = has(args, 'actorId') && args.actorId != null ? this.#get('members', args.actorId) : null;
       const value = this.#apply(op, args, actor);
+      if (args[admission]) this.#recordAdmission(args[admission], 'started');
       this.db.exec('COMMIT');
       return value;
     } catch (error) {
+      const trace = args[admission];
+      if (trace && this.db.isTransaction && error.code !== 'ERR_SQLITE_ERROR') {
+        try {
+          this.db.exec('ROLLBACK TO beforeStart');
+          const denied = ['AO_PROJECT_LIMIT', 'AO_HEAVY_LIMIT'].includes(error.code);
+          const waiting = error.cooldownMs && trace.source === 'mcp' && trace.checks.length < 3;
+          const outcome = waiting ? 'deferred' : denied ? 'rejected' : 'interrupted';
+          this.#recordAdmission(trace, outcome);
+          this.db.exec('COMMIT');
+          const last = trace.checks.at(-1);
+          if (outcome === 'rejected' && ['cpu', 'memory', 'gpu', 'vram'].includes(last.gate)) {
+            this.#observe(trace.requestId);
+          }
+        } catch {
+          // A diagnostics failure must not mask the original refusal.
+        }
+      }
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       if (error.code === 'ERR_SQLITE_ERROR') {
         if (error.message.includes('members.sessionId'))
@@ -270,16 +546,38 @@ class Store {
       (actor.kind === 'lead' && m.kind === 'worker' && actor.departmentId === m.departmentId)
     );
   }
-  #capacity(p, memberId) {
-    const { n } = this.#sql("SELECT COUNT(*) n FROM members WHERE projectId=? AND status='working' AND id<>?").get(
-      p.id,
-      memberId,
-    );
-    if (n >= p.maxActive) {
-      const error = new Error('项目最多允许 ' + p.maxActive + ' 人同时工作，请等其他成员完成任务后再试');
+  #hasActivities() {
+    return !this.readOnly || !!this.#sql("SELECT 1 FROM sqlite_master WHERE name='memberActivities'").get();
+  }
+  #activeCount(projectId = null, exceptId = '') {
+    const filter = " FROM members WHERE (? IS NULL OR projectId=?) AND id<>? AND ";
+    const args = [projectId, projectId, exceptId];
+    if (!this.#hasActivities())
+      return this.#sql('SELECT count(*) n' + filter + "status='working'").get(...args).n;
+    return this.#sql('SELECT count(*) n' + filter +
+      "(status='working' OR (kind='worker' AND id IN (SELECT memberId FROM memberActivities WHERE expiresAt>?)))",
+    ).get(...args, now()).n;
+  }
+  #capacity(p, memberId, limits, heavy = false) {
+    const n = this.#activeCount(p.id, memberId);
+    const budget = projectCapacity(p, n, limits);
+    const manual = !p.autoActive && n >= p.maxActive;
+    const hardwareGate =
+      heavy &&
+      limits.activeHeavy >= limits.maxHeavy &&
+      ['memory', 'cpu', 'gpu', 'vram', 'heavy_limit'].includes(limits.gate);
+    if (!budget.available && (manual || !hardwareGate)) {
+      const error = new Error(
+        manual
+          ? '项目最多允许 ' + p.maxActive + ' 人同时工作，请等其他成员完成任务后再试'
+          : budget.reason + '，请等名额恢复',
+      );
       error.code = 'AO_PROJECT_LIMIT';
+      error.active = n;
+      error.budget = budget;
       throw error;
     }
+    return budget;
   }
   #limitRow() {
     // Derive active use from the work itself. A block or submission releases capacity atomically.
@@ -300,16 +598,52 @@ class Store {
       ).get(),
     };
   }
-  #limits() {
+  #limits(existingWorker = false) {
     const row = this.#limitRow();
-    const limits = this.capacity(row);
-    check(Number.isSafeInteger(limits?.maxHeavy) && limits.maxHeavy >= 0, '暂时无法判断还能启动多少项高负载任务');
-    return { ...limits, activeHeavy: row.activeHeavy };
+    if (this.useSensor) {
+      this.#readSamples();
+      row.active = this.#activeCount() - Number(existingWorker);
+    }
+    const limits = this.capacity(row, this.samples);
+    check(
+      Number.isSafeInteger(limits?.maxHeavy) && limits.maxHeavy >= 0,
+      '暂时无法判断还能启动多少项高负载任务',
+    );
+    const result = { ...limits, activeHeavy: row.activeHeavy };
+    if (!this.readOnly || this.#sql("SELECT 1 FROM pragma_table_info('packs') WHERE name='phase'").get()) {
+      // Share isolation across all projects in the same transaction as admission.
+      const benchmark = this.#sql("SELECT 1 FROM packs WHERE phase='benchmark' AND status IN ('working','todo','rework','blocked') LIMIT 1").get();
+      if (benchmark) {
+        const active = this.#sql("SELECT 1 FROM packs WHERE phase='benchmark' AND status='working' LIMIT 1").get();
+        if (active) {
+          result.benchmarkActive = true;
+          result.maxHeavy = row.activeHeavy;
+          result.available = 0;
+          result.gate = 'benchmark';
+          result.reason = phaseHold({}, result);
+          delete result.cooldownMs;
+        } else {
+          result.interfering = this.#sql("SELECT count(*) n FROM packs WHERE status='working' AND (phase IS NULL OR phase NOT IN ('analysis','report'))").get().n;
+          if (this.#hasActivities()) result.interfering += this.#sql(
+            "SELECT count(*) n FROM memberActivities a JOIN members m ON m.id=a.memberId WHERE a.kind='review' AND m.kind='worker' AND a.expiresAt>?",
+          ).get(now()).n;
+        }
+      }
+    }
+    return result;
   }
   #apply(op, a, actor) {
+    if (op === 'heavyLog') return this.#heavyLog(a, actor);
     if (op === 'context') return this.#context(a, actor);
     if (op === 'saveContext') return this.#saveContext(a, actor);
-    if (op === 'getLimits') return this.#limits();
+    if (op === 'getLimits') {
+      const limits = this.#limits();
+      if (a.projectId) {
+        const p = this.#project(a.projectId, actor, false);
+        return { ...limits, project: projectCapacity(p, this.#activeCount(p.id), limits) };
+      }
+      return limits;
+    }
     if (op === 'setLimits') {
       check(!actor, '高负载任务上限由本机用户配置，成员无权修改');
       const maxHeavy = num(a.maxHeavy, '高负载任务上限', 0, 16);
@@ -341,6 +675,22 @@ class Store {
         reports: executionOnly ? [] : select('reports', 'DESC'),
         events: executionOnly ? [] : select('events', 'DESC'),
       };
+      if (this.#hasActivities()) {
+        const activities = this.#all(
+          'SELECT a.*,p.title FROM memberActivities a JOIN members m ON m.id=a.memberId ' +
+          'LEFT JOIN packs p ON p.id=a.packId WHERE m.projectId=? AND a.expiresAt>?',
+          project.id, now(),
+        );
+        const byId = new Map(snapshot.members.map((m) => [m.id, m]));
+        const reviews = new Set();
+        for (const entry of activities) {
+          this.#showActivity(byId.get(entry.memberId), entry);
+          if (entry.kind === 'review') reviews.add(entry.packId);
+        }
+        for (const pack of snapshot.packs) {
+          if (pack.status === 'review' && reviews.has(pack.id)) pack.reviewing = true;
+        }
+      }
       if (a.includeLimits === true) snapshot.limits = this.#limits();
       if (executionOnly || a.includeContext || a.contextIndex) {
         // Older databases gain the view when the next writable MCP client connects.
@@ -371,10 +721,15 @@ class Store {
         leadId: randomUUID(),
       };
       if (isRoot) {
+        if (has(a, 'hasDevelopment')) obj.hasDevelopment = bool(a.hasDevelopment, '包含研发');
         obj.maxActive = num(a.maxActive ?? 4, '最多同时工作的人数', 1, 100);
+        obj.autoActive = !has(a, 'maxActive');
         obj.archived = false;
         obj.createdAt = now();
-      } else obj.projectId = p.id;
+      } else {
+        obj.projectId = p.id;
+        obj.discipline = option(a.discipline ?? 'auto', disciplines, '部门职能');
+      }
       const projectId = p?.id ?? obj.id;
       const role = isRoot ? '项目负责人' : '部门负责人';
       this.#save(isRoot ? 'projects' : 'departments', obj);
@@ -407,8 +762,10 @@ class Store {
       const obj = department ?? p;
       if (has(a, 'name')) obj.name = nameOf(a.name);
       if (has(a, 'description')) obj.description = string(a.description, '说明');
+      if (!isRoot && has(a, 'discipline')) obj.discipline = option(a.discipline, disciplines, '部门职能');
       let note = '更新' + (isRoot ? '项目' : '部门');
       if (isRoot) {
+        if (has(a, 'hasDevelopment')) p.hasDevelopment = bool(a.hasDevelopment, '包含研发');
         check(!p.archived || a.archived === false, '项目已归档，请先恢复项目');
         if (has(a, 'archived') && p.archived !== a.archived) {
           p.archived = bool(a.archived, '归档状态');
@@ -416,19 +773,27 @@ class Store {
             !p.archived || !this.#sql("SELECT 1 FROM packs WHERE projectId=? AND status='working'").get(p.id),
             '还有任务正在进行，请等任务结束后再归档',
           );
+          check(!p.archived || !this.#sql(
+            'SELECT 1 FROM memberActivities a JOIN members m ON m.id=a.memberId WHERE m.projectId=? AND a.expiresAt>? LIMIT 1',
+          ).get(p.id, now()), '还有成员正在验收或协调，请等本轮结束后再归档');
           note = p.archived ? '归档项目' : '恢复项目';
         }
         if (has(a, 'maxActive')) {
+          check(a.autoActive !== true, '请在自动调节和手动人数上限中选择一项');
+          p.autoActive = false;
           p.maxActive = num(a.maxActive, '最多同时工作的人数', 1, 100);
-          const { n } = this.#sql("SELECT COUNT(*) n FROM members WHERE projectId=? AND status='working'").get(
-            p.id,
-          );
+          const n = this.#activeCount(p.id);
           check(p.maxActive >= n, '同时工作的人数上限不能低于当前正在工作的人数');
+        }
+        if (has(a, 'autoActive')) {
+          p.autoActive = bool(a.autoActive, '自动调节');
+          check(p.autoActive || has(a, 'maxActive'), '关闭自动调节时请指定 maxActive');
         }
       }
       this.#log(p.id, note + '「' + obj.name + '」', obj.leadId);
       return this.#save(isRoot ? 'projects' : 'departments', obj, true);
     }
+    if (op === 'updateMember' && has(a, 'activity')) return this.#syncActivity(a, actor);
     if (op === 'createMember' || op === 'updateMember') return this.#member(op, a, actor);
     if (op === 'createPack' || op === 'updatePack') return this.#pack(op, a, actor);
     if (['startPack', 'progressPack', 'blockPack', 'submitPack', 'reviewPack'].includes(op))
@@ -559,6 +924,79 @@ class Store {
     this.#log(project.id, action + '共享上下文「' + entry.title + '」 · 第 ' + entry.version + ' 版');
     return this.#context({ projectId: project.id, contextId: entry.id }, actor);
   }
+  #activity(memberId) {
+    return this.#sql(
+      'SELECT a.*,p.title FROM memberActivities a LEFT JOIN packs p ON p.id=a.packId WHERE a.memberId=? AND a.expiresAt>?',
+    ).get(memberId, now());
+  }
+  #showActivity(member, entry) {
+    // Never persist the display override. Other transitions can change the
+    // underlying status while a different member is reviewing this person's work.
+    if (entry) {
+      member.registeredStatus = member.status;
+      member.status = 'working';
+      member.activity = { ...entry, label: activityLabels[entry.kind] };
+    }
+    return member;
+  }
+  #syncActivity(a, actor) {
+    check(actor && actor.id === a.memberId, '仅成员本人可以同步工作，请传相同的 actorId 和 memberId');
+    const p = this.#project(actor.projectId, actor);
+    const op = option(a.activity, activityKinds, '工作类型');
+    const starting = has(activityLabels, op);
+    const keys = ['actorId', 'memberId', 'activity'];
+    if (!starting) keys.push('activityId');
+    if (op === 'review') keys.push('packId', 'expectedRevision');
+    if (starting || op === 'progress' || op === 'pause') keys.push('note');
+    check(Object.keys(a).every((k) => keys.includes(k)), '同步工作时只传本次操作需要的参数，不能同时修改成员资料或状态');
+    const note = string(a.note, '工作说明', 240, op === 'progress');
+    const current = this.#activity(actor.id);
+    const updatedAt = now();
+    // No heartbeat. An interrupted client cannot hold a slot indefinitely.
+    const expiresAt = new Date(Date.parse(updatedAt) + 60 * 60 * 1000).toISOString();
+    if (!starting) {
+      check(current && current.id === a.activityId, '登记已结束或已变更，请先用 status 核对本人当前工作');
+      if (op === 'progress') {
+        this.#sql('UPDATE memberActivities SET note=?,updatedAt=?,expiresAt=? WHERE id=?')
+          .run(note, updatedAt, expiresAt, current.id);
+        this.#log(p.id, actor.name + ' · ' + activityLabels[current.kind] + ' · ' + note, actor.id, current.packId);
+        return this.#showActivity(actor, this.#activity(actor.id));
+      }
+      check(op !== 'finish' || current.kind !== 'review', '验收完成请用 reviewPack 提交结论，暂时停止请用 pause');
+      this.#sql('DELETE FROM memberActivities WHERE id=?').run(current.id);
+      const action = op === 'pause' ? '暂停' : '完成';
+      this.#log(p.id, actor.name + action + (current.title ? '验收「' + current.title + '」' :
+        current.kind === 'coordinate' ? '协调' : '整理汇报') + (note ? ' · ' + note : ''), actor.id, current.packId);
+      return actor;
+    }
+    let pack;
+    if (op === 'review') {
+      pack = this.#get('packs', a.packId, p.id);
+      check(pack.reviewerId === actor.id, '仅指定验收人可登记验收');
+      check(pack.status === 'review' && pack.revision === a.expectedRevision, '请核对待验收任务及本次 expectedRevision');
+    }
+    if (op === 'coordinate') check(actor.kind !== 'worker', '协调调度由项目负责人或部门主管登记');
+    if (current) {
+      check(current.kind === op && current.packId === (pack?.id ?? null) &&
+        current.revision === (pack?.revision ?? null), '已有其他工作，请先完成或暂停');
+      return this.#showActivity(actor, current);
+    }
+    check(!this.#sql("SELECT 1 FROM packs WHERE assigneeId=? AND status='working'").get(actor.id),
+      '正在执行任务时请用 progressPack 同步，不能同时登记其他工作');
+    if (actor.kind === 'worker') {
+      const limits = this.#limits(actor.status === 'working');
+      if (pack) check(!limits.benchmarkActive, '性能基准测试进行中，请稍后再开始验收');
+      this.#capacity(p, actor.id, limits);
+    }
+    this.#sql('DELETE FROM memberActivities WHERE expiresAt<=?').run(updatedAt);
+    this.#save('memberActivities', {
+      memberId: actor.id, id: randomUUID(), kind: op, packId: pack?.id ?? null, revision: pack?.revision ?? null,
+      note, startedAt: updatedAt, updatedAt, expiresAt,
+    });
+    const what = pack ? '验收「' + pack.title + '」第 ' + pack.revision + ' 版' : op === 'coordinate' ? '协调' : '整理汇报';
+    this.#log(p.id, actor.name + '开始' + what + (note ? ' · ' + note : ''), actor.id, pack?.id);
+    return this.#showActivity(actor, this.#activity(actor.id));
+  }
   #member(op, a, actor) {
     const create = op === 'createMember';
     const m = create
@@ -580,6 +1018,9 @@ class Store {
     }
     const p = this.#project(m.projectId, actor);
     check(this.#manages(actor, m) || actor.id === m.id, '仅负责人或成员本人可修改');
+    const activity = !create && this.#activity(m.id);
+    check(!activity || (!has(a, 'status') && (!has(a, 'sessionId') || a.sessionId === m.sessionId) &&
+      (!has(a, 'departmentId') || a.departmentId === m.departmentId)), '成员有正在进行的工作，请先完成或暂停再更改');
     if (!create && has(a, 'expectedSessionId')) {
       check(has(a, 'sessionId'), '指定 expectedSessionId 时请同时传入 sessionId');
       const previous = session(a.expectedSessionId);
@@ -587,7 +1028,7 @@ class Store {
         ['memberId', 'actorId', 'sessionId', 'expectedSessionId'].includes(key),
       );
       // The lead and a newly created thread may register the same session concurrently.
-      if (bindingOnly && m.sessionId === session(a.sessionId)) return m;
+      if (bindingOnly && m.sessionId === session(a.sessionId)) return this.#showActivity(m, activity);
       check(m.sessionId === previous, '成员绑定的会话已变更，请重新查看团队，保留已有会话');
     }
     const working = !create && this.#sql("SELECT 1 FROM packs WHERE assigneeId=? AND status='working'").get(m.id);
@@ -614,6 +1055,7 @@ class Store {
     if (create || has(a, 'name')) m.name = nameOf(a.name);
     if (create || has(a, 'role')) m.role = string(a.role, '岗位', 128, true);
     if (has(a, 'description')) m.description = string(a.description, '岗位说明');
+    const previousEffort = m.effort;
     if (has(a, 'effort')) m.effort = option(a.effort, ['medium', 'high', 'xhigh'], '推理强度');
     if (has(a, 'sessionId')) {
       const next = session(a.sessionId);
@@ -621,14 +1063,18 @@ class Store {
       m.sessionId = next;
     }
     if (!create && has(a, 'status')) {
+      const previousStatus = m.status;
       m.status = option(a.status, ['idle', 'working', 'waiting', 'sleeping'], '成员状态');
       check(m.kind === 'worker' || m.status !== 'working', workerOnly);
       check(!working || m.status === 'working', '成员正在执行任务，请先提交验收，或在无法继续时标记为受阻');
-      if (m.status === 'working') this.#capacity(p, m.id);
+      if (m.status === 'working' && previousStatus !== 'working') this.#capacity(p, m.id, this.#limits());
     }
     this.#save('members', m, !create);
-    this.#log(p.id, (create ? '新增成员' : '更新成员') + '「' + m.name + '」 · ' + m.role, m.id);
-    return m;
+    const effortNote = create
+      ? ' · 建议推理强度 ' + m.effort
+      : previousEffort !== m.effort ? ' · 建议推理强度 ' + previousEffort + ' → ' + m.effort : '';
+    this.#log(p.id, (create ? '新增成员' : '更新成员') + '「' + m.name + '」 · ' + m.role + effortNote, m.id);
+    return this.#showActivity(m, activity);
   }
   #dependencies(p, ids, id) {
     const graph = new Map(
@@ -697,12 +1143,27 @@ class Store {
     if (create || has(a, 'title')) w.title = string(a.title, '任务名称', 256, true);
     if (has(a, 'criteria')) w.criteria = string(a.criteria, '验收标准');
     if (has(a, 'description')) w.description = string(a.description, '工作说明');
-    if (has(a, 'workload')) w.workload = option(a.workload, ['normal', 'heavy'], '预计资源占用');
+    if (has(a, 'phases')) {
+      check(actor, '设置任务阶段须传负责人的 actorId');
+      check(!w.phase || (w.phase === w.phases[0] && !w.progress && w.status !== 'blocked'), '阶段计划已在执行，不能重置');
+      check(Array.isArray(a.phases) && a.phases.length > 0, '阶段计划不能为空');
+      const plan = a.phases.map((v) => option(v, Object.keys(phases), '阶段'));
+      check(new Set(plan).size === plan.length, '阶段不能重复');
+      if (has(a, 'workload')) option(a.workload, ['normal', 'heavy'], '预计资源占用');
+      const needsHeavy = w.workload === 'heavy' || a.workload === 'heavy' || w.phases?.some(heavyPhase);
+      check(!needsHeavy || plan.some(heavyPhase), '高负载任务的阶段计划必须保留构建、高负载验证或性能基准测试');
+      w.phases = plan;
+      enterPhase(w, plan[0]);
+    } else if (has(a, 'workload')) {
+      check(!w.phase, '分阶段任务按阶段自动确定负载，不能单独修改 workload');
+      w.workload = option(a.workload, ['normal', 'heavy'], '预计资源占用');
+    }
     if (has(a, 'dependsOn')) w.dependsOn = this.#dependencies(p, idList(a.dependsOn, '依赖'), w.id);
     w.updatedAt = modified(w.updatedAt);
     this.#save('packs', w, !create);
     const action = create ? '分配任务' : legacy ? previous.name + '移交任务' : '调整任务';
-    this.#log(p.id, action + '「' + w.title + '」 · ' + m.name, m.id, w.id);
+    const plan = has(a, 'phases') ? ' · ' + w.phases.map((x) => phases[x]).join(' → ') : '';
+    this.#log(p.id, action + '「' + w.title + '」 · ' + m.name + plan, m.id, w.id);
     return w;
   }
   #transition(op, a, actor) {
@@ -730,6 +1191,7 @@ class Store {
     const title = '「' + w.title + '」';
     let event;
     if (op === 'startPack') {
+      check(!this.#activity(m.id), '成员已登记其他工作，请先完成或暂停');
       check(['todo', 'rework', 'blocked'].includes(w.status), '只有待开始、待修改或受阻的任务可以开始');
       // Recheck the exact active versions in the same transaction that claims the slot.
       // A publication may have landed after the desktop runner prepared its prompt.
@@ -753,16 +1215,61 @@ class Store {
         !this.#sql("SELECT 1 FROM packs WHERE assigneeId=? AND status='working'").get(m.id),
         '该成员已在执行其他任务，请等待任务结束或改派给其他成员',
       );
-      this.#capacity(p, m.id);
+      const limits = this.#limits(m.status === 'working');
+      const isolation = phaseHold(w, limits);
       if (w.workload === 'heavy') {
-        const { maxHeavy, activeHeavy, reason, cooldownMs } = this.#limits();
-        if (activeHeavy >= maxHeavy) {
+        const trace = (a[admission] ??= {
+          requestId: randomUUID(),
+          projectId: p.id,
+          packId: w.id,
+          memberId: m.id,
+          member: m.name,
+          title: w.title,
+          source: a.source || 'local',
+          ...(w.phase && { phase: w.phase }),
+          checks: [],
+        });
+        if (isolation) {
+          limits.gate = 'benchmark';
+          limits.reason = isolation;
+          limits.maxHeavy = limits.activeHeavy;
+          limits.available = 0;
+          delete limits.cooldownMs;
+        }
+        let budget;
+        try {
+          budget = this.#capacity(p, m.id, limits, true);
+        } catch (error) {
+          if (error.code === 'AO_PROJECT_LIMIT') {
+            trace.checks.push({
+              at: now(),
+              projectActive: error.active,
+              projectMax: error.budget.max,
+              gate: 'project_limit',
+              reason: error.message,
+              limits: limits.workers ? limits : null,
+            });
+          }
+          throw error;
+        }
+        const { maxHeavy, activeHeavy, reason, cooldownMs } = limits;
+        const denied = activeHeavy >= maxHeavy;
+        trace.checks.push({
+          at: now(),
+          projectActive: budget.active,
+          projectMax: budget.max,
+          limits,
+          gate: denied ? limits.gate || (cooldownMs ? 'cooldown' : 'heavy_limit') : null,
+          reason: denied ? reason || '高负载任务已达上限' : '',
+        });
+        if (denied) {
           const error = new Error('暂时无法开始高负载任务。' + (reason || '已达到同时运行的上限，请稍后再试'));
           error.code = 'AO_HEAVY_LIMIT';
           if (cooldownMs > 0) {
             error.cooldownMs = cooldownMs;
             // A delayed MCP request must match the exact assignment originally checked.
             error.expected = {
+              [admission]: trace,
               expectedAssigneeId: m.id,
               expectedSessionId: m.sessionId,
               expectedStatus: w.status,
@@ -772,8 +1279,14 @@ class Store {
           throw error;
         }
         this.#sql('UPDATE officeLimits SET lastHeavyAt=? WHERE id=1').run(Date.now());
+      } else {
+        check(!isolation, isolation);
+        this.#capacity(p, m.id, limits);
       }
-      event = m.name + { todo: '开始执行', rework: '开始返工', blocked: '恢复执行' }[w.status] + title;
+      const start = phaseSummary(w).resumePhase ? '继续执行' :
+        { todo: '开始执行', rework: '开始返工', blocked: '恢复执行' }[w.status];
+      event = m.name + start + title;
+      if (w.phase) event += ' · ' + phases[w.phase];
       if (w.status === 'blocked') {
         w.feedback = w.reworkFeedback;
         w.reworkFeedback = '';
@@ -782,13 +1295,21 @@ class Store {
       m.status = 'working';
     } else if (reviewing) {
       check(w.status === 'review', '只有待验收的任务可以验收');
+      const activity = w.reviewerId && this.#activity(w.reviewerId);
+      if (activity?.kind === 'review') {
+        check(activity.packId === w.id && activity.revision === w.revision, '请先结束当前登记的验收');
+        check(a.expectedRevision === w.revision, '请传入本次验收的 expectedRevision');
+      }
       check(
         !has(a, 'expectedRevision') || a.expectedRevision === w.revision,
         '交付版本已变化，请重新查看最新成果后再验收',
       );
       const accept = bool(a.accept, '验收结果');
       w.feedback = string(a.feedback, '退回原因', 4000, !accept);
+      this.#sql('DELETE FROM memberActivities WHERE memberId=? AND packId=? AND revision=?')
+        .run(w.reviewerId, w.id, w.revision);
       w.status = accept ? 'done' : 'rework';
+      if (!accept && w.phases) enterPhase(w, w.phases[0]);
       w.progress = accept ? 100 : 0;
       event =
         title +
@@ -807,6 +1328,25 @@ class Store {
         w.progress = num(a.progress, '验收前进度', 0, 99);
         const note = string(a.note, '进度备注');
         event = title + '进度 ' + w.progress + '%' + (note ? ' · ' + note : '');
+        if (has(a, 'nextPhase')) {
+          check(actor && has(a, 'expectedUpdatedAt'), '切换阶段须传 actorId 和最新的 expectedUpdatedAt');
+          check(w.phase, '此任务未设置阶段计划');
+          const next = option(a.nextPhase, Object.keys(phases), '下一阶段');
+          check(next === phaseSummary(w).nextPhase, '只能按计划进入紧邻的下一阶段，请重新查看任务');
+          const previous = w.phase;
+          const acquire = heavyPhase(next) && (!heavyPhase(previous) || next === 'benchmark');
+          const isolation = quietPhase(previous) && !quietPhase(next) &&
+            this.#sql("SELECT 1 FROM packs WHERE status='working' AND phase='benchmark' LIMIT 1").get();
+          // Finishing a phase is a durable checkpoint. A heavier phase cannot
+          // start until startPack rechecks this assignment and all shared limits.
+          enterPhase(w, next);
+          if (acquire || isolation || a.pauseAfterPhase === true) {
+            w.status = w.revision ? 'rework' : 'todo';
+            m.status = 'waiting';
+          }
+          event = title + '进度 ' + w.progress + '% · ' + phases[previous] + '完成，' +
+            (w.status === 'working' ? '已进入' : '等待启动') + phases[next] + (note ? ' · ' + note : '');
+        } else check(!a.pauseAfterPhase, '暂停交接时请同时指定 nextPhase');
       } else if (op === 'blockPack') {
         // Keep the reviewer's instructions across a block/resume cycle.
         w.reworkFeedback = w.feedback;
@@ -815,6 +1355,7 @@ class Store {
         m.status = 'waiting';
         event = title + '受阻 · ' + w.feedback;
       } else {
+        check(!w.phase || w.phase === w.phases.at(-1), '还有未完成的阶段，请按计划切换阶段后再提交');
         w.output = string(a.output, '交付成果', 60000, true);
         w.revision++;
         w.feedback = '';
@@ -828,6 +1369,14 @@ class Store {
     this.#sql('UPDATE members SET status=? WHERE id=?').run(m.status, m.id);
     this.#log(p.id, event, who, w.id);
     this.#save('packs', w, true);
+    if (op === 'progressPack' && has(a, 'nextPhase')) {
+      const requiresStart = w.status !== 'working';
+      return {
+        ...w, requiresStart,
+        next: requiresStart ? '已释放原名额。按最新 dispatch 和原有分工安排同一任务，startPack 获准前不要执行新阶段。'
+          : '已进入' + phases[w.phase] + '，沿用当前名额。',
+      };
+    }
     if (reviewing && w.status === 'rework') {
       if (m.kind !== 'worker')
         return {
@@ -846,6 +1395,7 @@ class Store {
           packId: w.id,
           memberId: m.id,
           sessionId: m.sessionId,
+          thinking: m.effort,
           next: '验收人不要代修。按 dispatch 将原任务和修改要求交回原执行人，待其提交新版后复验。',
         },
       };
@@ -854,4 +1404,4 @@ class Store {
   }
 }
 
-module.exports = { Store, defaultDbPath };
+module.exports = { Store, defaultDbPath, disciplines, projectCapacity, phases, phaseSummary, phaseHold, quietPhase, activityKinds, usesSlot };

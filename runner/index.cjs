@@ -45,7 +45,7 @@ function buildPrompt(snapshot, pack, member, status) {
     context.push({ title, version, content, source });
   }
   const material = {
-    开工前的协作状态: status,
+    任务开始前的协作状态: status,
     共享上下文: context,
     ...(notes.length > context.length
       ? { 未附规范条数: notes.length - context.length, 提示: '如缺少必要规范，返回 blocked 说明缺口。' }
@@ -186,7 +186,9 @@ function createRunner({ store, onChange = () => {}, dataDir, execute = executeCo
     if (approval && approval !== authorizationStamp(snapshot, packId, cwd))
       throw new Error('授权内容有变化，请核对后重新确认。');
     const pack = snapshot.packs.find((p) => p.id === packId);
-    if (!pack || !['todo', 'rework', 'blocked'].includes(pack.status)) throw new Error('该任务当前不能启动。');
+    if (pack?.phase) throw new Error('分阶段任务需要由原执行人在独立会话中通过 MCP 交接。');
+    if (!pack || !['todo', 'rework', 'blocked'].includes(pack.status))
+      throw new Error('该任务当前不能启动。');
     const member = snapshot.members.find((m) => m.id === pack.assigneeId);
     if (!member) throw new Error('请先分配任务。');
     const session = managedSession(storage, cwd, member);
@@ -227,9 +229,15 @@ function createRunner({ store, onChange = () => {}, dataDir, execute = executeCo
     } catch (err) {
       // Capacity can change between queue inspection and BEGIN IMMEDIATE.
       // Only this transaction's pre-start refusal may keep a grant pending.
-      if (approval && pack.workload === 'heavy' && err.code === 'AO_HEAVY_LIMIT') {
+      if (
+        approval &&
+        (err.code === 'AO_PROJECT_LIMIT' || (pack.workload === 'heavy' && err.code === 'AO_HEAVY_LIMIT'))
+      ) {
+        err.waitReason =
+          err.code === 'AO_PROJECT_LIMIT'
+            ? err.message
+            : store.call('getLimits').reason || '高负载任务已达上限';
         err.code = 'AO_HEAVY_NOT_STARTED';
-        err.waitReason = store.call('getLimits').reason || '高负载任务已达上限';
       }
       throw err;
     }

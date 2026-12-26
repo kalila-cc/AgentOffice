@@ -28,10 +28,16 @@
   --gold: #fac774;
   --tint: #393127;
   --stroke: #957443;
-  --green: #72d6ac;
+  --green: #9bcc90;
+  --working: #58a6ff;
+  --sleeping: #be9bff;
   --blue: #8ab4ed;
   --red: #ff9184;
-  --lilac: #bda6f3;
+  --waiting: #f3c279;
+  --track: #414348;
+  --meter: linear-gradient(100deg, #d99842, #ffd588);
+  --badge: var(--gold);
+  --highlight: linear-gradient(112deg, var(--tint), transparent);
   --grid: #ffffff09;
   --wire: #555962;
   --shadow: 0 3px 7px #080b101a, 0 1px 2px #080b101c;
@@ -56,13 +62,32 @@
   --gold: #fac368;
   --tint: #fff0d3;
   --stroke: #c4903a;
-  --green: #12734f;
+  --green: #40713e;
+  --working: #1264d9;
+  --sleeping: #7040c6;
   --blue: #275e9e;
   --red: #b22d25;
-  --lilac: #6d4e9d;
+  --waiting: #8e5104;
+  --track: #e4e0d7;
+  --meter: linear-gradient(100deg, #d49234, #f6be61);
   --grid: #362d1a0d;
   --wire: #b4afa4;
   --shadow: 0 2px 5px #49360c0b, 0 1px 2px #43371b08;
+}
+/* Keep the original gold palette exact. Bound lightness for the other
+   accent hues so pale, dark and grayscale custom seeds stay readable. */
+:root[data-accent]:not([data-accent='gold']) {
+  --accent: oklch(from var(--seed) calc(0.78 + l * 0.1) min(c, 0.115) h);
+  --tint: color-mix(in oklab, var(--accent) 17%, var(--card));
+  --stroke: oklch(from var(--seed) calc(0.62 + l * 0.18) min(c, 0.14) h);
+  --badge: oklch(from var(--seed) calc(0.78 + l * 0.1) min(c, 0.12) h);
+  --meter: linear-gradient(100deg, var(--stroke), var(--badge));
+}
+:root[data-theme='light'][data-accent]:not([data-accent='gold']) {
+  --accent: oklch(from var(--seed) calc(0.37 + l * 0.1) min(c, 0.13) h);
+  --tint: color-mix(in oklab, var(--stroke) 14%, var(--card));
+  --stroke: oklch(from var(--seed) calc(0.48 + l * 0.16) min(c, 0.145) h);
+  --meter: linear-gradient(100deg, var(--stroke), oklch(from var(--seed) calc(0.62 + l * 0.17) min(c, 0.14) h));
 }
 * {
   scrollbar-width: thin;
@@ -90,7 +115,7 @@ button:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
-button:not(:disabled):active {
+button:not(:disabled, .tree button, .listrow):active {
   transform: scale(0.987);
 }
 button:focus-visible,
@@ -142,7 +167,7 @@ h3 {
   color: var(--muter);
 }
 ::selection {
-  background: var(--gold);
+  background: var(--badge);
   color: #22190c;
 }
 .btn,
@@ -427,7 +452,7 @@ kbd {
   height: 7px;
   top: 5px;
   right: 6px;
-  background: var(--gold);
+  background: var(--badge);
   box-shadow: 0 0 0 2px var(--frame);
   border-radius: 50%;
 }
@@ -481,7 +506,7 @@ kbd {
   position: absolute;
   right: 7px;
   top: 4px;
-  background: var(--gold);
+  background: var(--badge);
   border-radius: 10px;
   color: #2b1e07;
   font: 650 10px/16px 'Geist Variable';
@@ -557,6 +582,33 @@ main {
   color: var(--mute);
   font-size: 13px;
 }
+.project-pulse {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
+  white-space: nowrap;
+  gap: clamp(10px, 1.1vw, 18px);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.project-pulse .progress {
+  flex: none;
+  width: clamp(70px, 9vw, 160px);
+}
+@media (max-width: 1149px) {
+  .pagehead:has(.project-pulse) .caption {
+    display: none;
+  }
+}
+.team-work b,
+.project-pulse b {
+  color: var(--accent);
+}
+.current-work:is(.s-blocked, .s-rework) .progress > span,
+.boxlink:has(.s-blocked, .s-rework) .progress > span {
+  background: var(--red);
+}
 
 .org-layout {
   display: flex;
@@ -574,11 +626,9 @@ main {
 }
 .map-area:not(.as-list) {
   background-image:
-    radial-gradient(circle, var(--grid) 1.3px, transparent 1.45px),
-    radial-gradient(ellipse at 50% 20%, color-mix(in srgb, var(--gold) 3%, transparent), transparent 68%);
-  background-size:
-    18px 18px,
-    100% 100%;
+    radial-gradient(circle, var(--grid) 1.2px, transparent 1.4px),
+    radial-gradient(ellipse at 50% 20%, color-mix(in srgb, var(--badge) 3%, transparent), transparent 68%);
+  background-size: 18px 18px, 100% 100%;
 }
 .map-tools {
   display: flex;
@@ -639,6 +689,7 @@ main {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -685,16 +736,6 @@ main {
 .dept {
   position: relative;
   width: 262px;
-  --group: var(--blue);
-}
-.dept:nth-child(3n + 1) {
-  --group: #e6987e;
-}
-.dept:nth-child(3n + 3) {
-  --group: var(--green);
-}
-[data-theme='light'] .dept:nth-child(3n + 1) {
-  --group: #bc5437;
 }
 .dept:before {
   top: -28px;
@@ -734,6 +775,7 @@ main {
 .boss {
   position: relative;
   overflow: hidden;
+  transition: background-color 0.18s;
 }
 .dept-top {
   display: flex;
@@ -741,18 +783,21 @@ main {
   align-items: center;
   padding: 6px 9px 6px 14px;
   border-bottom: 1px solid transparent;
-  background: color-mix(in srgb, var(--group) 5%, var(--card));
 }
 .dept-top b {
   font-size: 14px;
 }
-.depticon {
-  color: var(--group);
+.dept-top svg {
+  color: var(--mute);
 }
 .dept-top .count {
-  color: var(--group);
-  background: color-mix(in srgb, var(--group) 12%, transparent);
   font-family: 'Geist Mono';
+}
+.focused .dept-top :is(.depticon, b, .count) {
+  color: var(--accent);
+}
+.focused .dept-top .count {
+  background: var(--tint);
 }
 .dept-top .icon-btn {
   width: 27px;
@@ -803,28 +848,40 @@ main {
   box-shadow: none;
   border-radius: 0;
   padding: 13px 14px;
+  background: transparent;
 }
 .member.root-employee {
   padding: 14px 17px;
   width: 262px;
-  border-color: var(--stroke);
-  background: linear-gradient(112deg, var(--tint), var(--card));
+  border: 0;
   box-shadow: 0 4px 18px #0000000d;
 }
-.member:hover,
+/* Keep the selection gradient above the hover color, leaving the card edge unchanged. */
+.member.root-employee,
+.twig .member.selected,
+.boss:has(.member.selected) {
+  background-image: var(--highlight);
+}
+.member.root-employee:hover,
+.boss:has(button:hover),
+.twig .member:hover {
+  background-color: color-mix(in srgb, var(--tint) 40%, var(--card));
+}
+/* Tint the entire card immediately, then let the normal background transition fade it out. */
+.member.root-employee:active,
+.boss:has(button:active),
+.twig .member:active,
+.row-table button.listrow:active {
+  background-color: color-mix(in srgb, var(--accent) 14%, var(--card));
+  transition-duration: 0s;
+}
 .task:hover,
 .project-tile:hover {
   background: var(--front);
   border-color: var(--muter);
 }
-.member.root-employee:hover {
-  border-color: var(--accent);
-}
-.member.selected,
-.boss:has(.selected) {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--tint);
-  background: var(--tint);
+.boss:has(.member.selected) .dept-top::after {
+  background: color-mix(in srgb, var(--stroke) 22%, transparent);
 }
 .persontext {
   min-width: 0;
@@ -864,11 +921,114 @@ main {
   width: 9px;
   height: 9px;
 }
+/* Measure the line and the Chinese glyphs with the same font to center status icons. */
+.org-layout .status {
+  font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+}
 .member > .status {
   font-size: 11.5px;
 }
-.member > .status > i {
-  display: none;
+/* Clip just the reflection, keeping text, progress, focus rings and row separators intact. */
+button:has(> .work-sheen) {
+  position: relative;
+  isolation: isolate;
+}
+.work-sheen {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  overflow: clip;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-sheen::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg,
+      transparent 10%, #ffffff06 23%, #ffffff14 37%,
+      #ffffff26 44%, #ffffff40 46%, #ffffff19 48%,
+      #ffffff11 52%, #ffffff26 53%, #ffffff0e 57%, transparent 85%
+    ) center / min(95%, 440px) 100% no-repeat;
+    animation: work-sweep 3.4s cubic-bezier(.32, .12, .56, .95) var(--sweep-delay) infinite;
+  }
+  :root[data-theme='light'] .work-sheen::before {
+    background-image: linear-gradient(90deg,
+      transparent 10%, #00000004 23%, #0000000d 37%,
+      #0000001a 44%, #fffffff5 46%, #fffc 48%,
+      #00000014 51%, #fffb 53%, #0000000e 57%, transparent 85%
+    );
+  }
+  @keyframes work-sweep {
+    0% { transform: translateX(-105%) skewX(-22deg); opacity: 0; }
+    8%, 58% { opacity: 0.4; }
+    66%, 100% { transform: translateX(105%) skewX(-22deg); opacity: 0; }
+  }
+}
+.member-activity {
+  flex: none;
+}
+.work-bars rect {
+  transform-origin: 8px 14px;
+  transform: scaleY(0.58);
+  animation: work-beat 1.6s ease-in-out var(--phase) infinite;
+}
+.work-bars rect:nth-child(2) {
+  transform: scaleY(1);
+  animation-delay: calc(var(--phase) - 0.52s);
+}
+.work-bars rect:last-child {
+  transform: scaleY(0.76);
+  animation-delay: calc(var(--phase) - 1.06s);
+}
+@keyframes work-beat {
+  0%, 100% { transform: scaleY(0.38); }
+  30% { transform: scaleY(1); }
+  62% { transform: scaleY(0.52); }
+  80% { transform: scaleY(0.74); }
+}
+.hourglass,
+.sand-top,
+.sand-stream,
+.sand-base {
+  animation: 3.2s linear var(--phase) infinite;
+}
+.hourglass {
+  animation-name: glass-turn;
+  transform-origin: 8px 8px;
+  animation-timing-function: cubic-bezier(0.65, 0, 0.25, 1);
+}
+.sand-top {
+  transform-origin: 8px 6.7px;
+  transform: scale(0.8);
+  animation-name: sand-drain;
+}
+.sand-stream {
+  opacity: 0;
+  animation-name: sand-flow;
+}
+.sand-base {
+  transform-origin: 8px 12.7px;
+  transform: scaleY(0.4);
+  animation-name: sand-fill;
+}
+@keyframes glass-turn {
+  0%, 78% { transform: rotate(0); }
+  95%, 100% { transform: rotate(180deg); }
+}
+@keyframes sand-drain {
+  0%, 4% { transform: scale(1); }
+  50% { transform: scale(0.58); }
+  71%, 100% { transform: scale(0); }
+}
+@keyframes sand-flow {
+  0%, 73%, 100% { opacity: 0; }
+  6%, 68% { opacity: 0.85; }
+}
+@keyframes sand-fill {
+  0%, 5% { transform: scaleY(0); }
+  73%, 100% { transform: scaleY(1); }
 }
 .current-work {
   display: flex;
@@ -897,7 +1057,8 @@ main {
   width: auto;
 }
 .twig .member:has(.progress),
-.boss .member:has(.progress) {
+.boss .member:has(.progress),
+.member.root-employee:has(.progress) {
   padding-bottom: 16px;
 }
 .progress {
@@ -906,13 +1067,13 @@ main {
   border-radius: 50px;
   overflow: hidden;
   height: 5px;
-  background: var(--edge);
+  background: var(--track);
 }
 .progress > span {
   display: block;
   border-radius: inherit;
   height: 100%;
-  background: var(--green);
+  background: var(--meter);
   transition: width 0.28s ease;
 }
 .dot,
@@ -930,10 +1091,10 @@ main {
   background: var(--green);
 }
 .dot.sleeping {
-  background: var(--lilac);
+  background: var(--sleeping);
 }
 .dot.waiting {
-  background: var(--accent);
+  background: var(--waiting);
 }
 .dot.idle {
   background: var(--muter);
@@ -950,18 +1111,21 @@ main {
 .s-done {
   color: var(--green);
 }
+.status.s-working:has(> .member-activity) {
+  color: var(--working);
+}
+.s-sleeping {
+  color: var(--sleeping);
+}
 .s-review,
 .s-waiting,
 .s-important {
-  color: var(--accent);
+  color: var(--waiting);
 }
 .s-blocked,
 .s-rework,
 .s-urgent {
   color: var(--red);
-}
-.s-sleeping {
-  color: var(--lilac);
 }
 .emptydept {
   display: grid;
@@ -1025,14 +1189,14 @@ main {
 }
 .steps span {
   flex: 1;
-  background: var(--edge);
+  background: var(--track);
   height: 7px;
   border-radius: 2px;
 }
 .steps i {
   display: block;
   height: 100%;
-  background: var(--gold);
+  background: var(--meter);
   border-radius: inherit;
 }
 .todo-line {
@@ -1376,6 +1540,90 @@ dd .icon-btn {
   flex: none;
   min-width: 90px;
 }
+.heavy-entry {
+  margin-bottom: 12px;
+  padding: 14px 20px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.heavy-entry header,
+.heavy-series,
+.heavy-series span,
+.heavy-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.heavy-entry h3 {
+  flex: 1;
+  min-width: 0;
+}
+.heavy-entry strong {
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.heavy-entry [data-outcome='rejected'] {
+  color: var(--red);
+}
+.heavy-entry [data-outcome='started'],
+.heavy-next {
+  color: var(--green);
+}
+.heavy-result,
+.heavy-next {
+  margin-top: 6px;
+}
+.heavy-series {
+  margin-top: 13px;
+  flex-wrap: wrap;
+  color: var(--mute);
+  font-size: 12px;
+}
+.heavy-series span:not(:first-child) {
+  flex-direction: column;
+  width: 52px;
+  gap: 3px;
+}
+.heavy-series i {
+  width: 100%;
+  height: 4px;
+  background: linear-gradient(to right, var(--fill) var(--value), var(--edge) var(--value));
+  border-radius: 2px;
+}
+.heavy-links {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  align-items: baseline;
+}
+.heavy-links details {
+  flex: 1;
+  min-width: 0;
+  color: var(--body);
+}
+.heavy-links summary {
+  width: fit-content;
+  color: var(--accent);
+}
+.heavy-check {
+  margin-top: 10px;
+  line-height: 1.8;
+}
+.heavy-metrics {
+  margin-top: 8px;
+  background: var(--field);
+  border-radius: 8px;
+  padding: 10px 15px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr));
+  gap: 4px 18px;
+}
 .trackdot {
   width: 8px;
   height: 8px;
@@ -1636,7 +1884,7 @@ dialog .task-detail {
   max-width: none;
 }
 .report:has(.report-text i) {
-  border-left: 3px solid var(--gold);
+  border-left: 3px solid var(--badge);
 }
 .projects-grid {
   display: grid;
@@ -1680,7 +1928,7 @@ dialog .task-detail {
   --mark: var(--blue);
 }
 .lane-review {
-  --mark: var(--accent);
+  --mark: var(--waiting);
 }
 .lane-done {
   --mark: var(--green);
@@ -1874,7 +2122,7 @@ dialog .task-detail {
   transition: width 0.4s;
 }
 .gauge:nth-child(even) meter::-webkit-meter-optimum-value {
-  background: var(--gold);
+  background: var(--badge);
 }
 .live-summary {
   grid-template-columns: repeat(4, minmax(0, 1fr));

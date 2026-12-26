@@ -114,7 +114,7 @@ function server(fixedDb, notify) {
     }
     function fail(cause) {
       const hint = ['AO_PROJECT_LIMIT', 'AO_HEAVY_LIMIT'].includes(cause.code)
-        ? '。本次未开工，结束本轮。负责人下次查看 status 的 dispatch，按原任务重新调度。'
+        ? '。任务未启动，请结束本轮。负责人下次查看 status 的 dispatch，按原任务重新调度。'
         : '';
       return success({ content: [{ type: 'text', text: (cause.message || '操作失败') + hint }], isError: true });
     }

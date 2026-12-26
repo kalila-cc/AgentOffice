@@ -105,7 +105,7 @@ test('同一 stdio 连接加载新版，清单变化只通知一次，缺文件�
   }
 });
 
-test('等待开工时发布新版，先完成旧请求再切换，不重复写入', async (t) => {
+test('等待任务启动时发布新版，先完成旧请求再切换，不重复写入', async (t) => {
   const { db, file, change, live } = fixture(t);
   const prev = process.env.AGENTOFFICE_DB;
   process.env.AGENTOFFICE_DB = db;

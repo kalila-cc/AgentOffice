@@ -1,4 +1,5 @@
 import { Panorama } from './Art';
+import { WorkSheen } from './WorkSheen';
 import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
 
 import {
@@ -28,14 +29,123 @@ import {
   groupIcon,
   Progress,
   stateNames,
+  phaseNames,
+  pendingName,
+  taskState,
+  time,
 } from './shared';
 
+const order = ['working', 'blocked', 'rework', 'review', 'todo', 'done'];
+function summarize(packs) {
+  const counts = {};
+  for (const p of packs) counts[p.status] = (counts[p.status] || 0) + 1;
+  const accepted = counts.done || 0;
+  const total = packs.length;
+  return { total, accepted, counts, pct: total ? Math.floor((accepted * 100) / total) : null };
+}
+function tasksFor(data, byId, m) {
+  return data.packs
+    .filter((p) => {
+      if (m.kind === 'project') return true;
+      if (m.kind === 'lead') return byId[p.assigneeId]?.departmentId === m.departmentId;
+      return p.assigneeId === m.id;
+    })
+    .sort(
+      (a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt),
+    );
+}
+export function ProjectPulse() {
+  const { data } = useDesk();
+  const { counts, accepted, total } = summarize(data.packs);
+  const reviewing = data.packs.filter((p) => p.reviewing).length;
+  if (reviewing) counts.review -= reviewing;
+  if (!total) return <span className="caption ml-auto">项目暂无任务</span>;
+  return (
+    <div className="project-pulse" role="group" aria-label="项目进度">
+      {!!reviewing && <span className="s-review">验收中 {reviewing}</span>}
+      {order
+        .slice(0, -1)
+        .filter((s) => counts[s])
+        .map((s) => (
+          <span key={s} className={'s-' + s}>
+            {s === 'todo' ? pendingName(data.packs) : stateNames[s]} {counts[s]}
+          </span>
+        ))}
+      <Progress value={(accepted * 100) / total} />
+      <span>
+        项目已验收{' '}
+        <b>
+          {accepted} / {total}
+        </b>
+      </span>
+    </div>
+  );
+}
+function Acceptance({ packs }) {
+  const { accepted, total, pct } = summarize(packs);
+  if (!total) return <p className="subtle">暂无任务</p>;
+  const steps = Math.min(36, total);
+  return (
+    <>
+      <div className="flex items-baseline justify-between mt-3 mb-1.5">
+        <span className="text-[13px]">
+          已验收 <b className="ml-1">{accepted}</b>
+          <span className="text-muted"> / {total}</span>
+        </span>
+        <strong className="pct">{pct}%</strong>
+      </div>
+      <div className="steps" role="progressbar" aria-label="已验收任务比例" aria-valuenow={pct}>
+        {Array.from({ length: steps }, (_, i) => (
+          <span key={i}>
+            <i style={{ width: Math.max(0, Math.min(100, ((accepted * steps) / total - i) * 100)) + '%' }} />
+          </span>
+        ))}
+      </div>
+    </>
+  );
+}
+function WorkList({ packs }) {
+  const [more, expand] = useState(false);
+  return (
+    <>
+      {packs.slice(0, more ? undefined : 3).map((p) => (
+        <BoxLink key={p.id} p={p} showUpdate />
+      ))}
+      {packs.length > 3 && (
+        <button className="textbtn mt-3" onClick={() => expand(!more)}>
+          {more ? '收起' : '查看全部 ' + packs.length + ' 项'}
+        </button>
+      )}
+    </>
+  );
+}
+function TeamProgress({ m, packs }) {
+  const open = packs.filter((p) => p.status !== 'done');
+  return (
+    <div className="detailpart team-progress">
+      <h3>{m.kind === 'project' ? '项目进度' : '部门进度'}</h3>
+      <Acceptance packs={packs} />
+      {!!packs.length && (
+        <>
+          <p className="subtle mt-4">
+            {open.length ? '剩余任务 · ' + open.length + ' 项' : '全部通过验收 · 最近完成'}
+          </p>
+          <WorkList packs={open.length ? open : packs.slice(0, 1)} />
+        </>
+      )}
+    </div>
+  );
+}
 function Overview() {
   const { data, byId, nav, viewTask } = useDesk(),
     { project, packs, members, reports } = data;
-  const accepted = packs.filter((p) => p.status === 'done').length;
-  const pct = packs.length ? Math.round((accepted * 100) / packs.length) : 0;
-  const items = packs.filter((p) => ['review', 'blocked', 'rework'].includes(p.status));
+  const running = packs
+    .filter((p) => p.status === 'working' || p.reviewing)
+    .sort((a, b) => latest(b).localeCompare(latest(a)));
+  function latest(p) {
+    return (p.reviewing && byId[p.reviewerId]?.activity?.updatedAt) || p.updatedAt;
+  }
+  const items = packs.filter((p) => !p.reviewing && ['review', 'blocked', 'rework'].includes(p.status));
   const last = reports.find((r) => !r.toId);
   const statuses = [
     ['working', '工作中'],
@@ -60,29 +170,16 @@ function Overview() {
         <p className="mt-2 text-muted text-[13px] leading-relaxed line-clamp-2" title={project.description}>
           {project.description}
         </p>
-        <div className="flex items-baseline justify-between mt-3 mb-1.5">
-          <span className="text-[13px]">
-            已验收 <b className="ml-1">{accepted}</b>
-            <span className="text-muted"> / {packs.length}</span>
-          </span>
-          <strong className="pct">{pct}%</strong>
-        </div>
-        <div className="steps" role="progressbar" aria-label="已验收任务比例" aria-valuenow={pct}>
-          {Array.from({ length: Math.min(36, packs.length || 1) }, (_, i) => (
-            <span key={i}>
-              <i
-                style={{
-                  width:
-                    Math.max(
-                      0,
-                      Math.min(100, ((accepted / (packs.length || 1)) * Math.min(36, packs.length) - i) * 100),
-                    ) + '%',
-                }}
-              />
-            </span>
-          ))}
-        </div>
+        <Acceptance packs={packs} />
       </div>
+      {!!running.length && (
+        <div className="detailpart">
+          <PanelTitle>
+            正在进行 <span className="count">{running.length}</span>
+          </PanelTitle>
+          <WorkList packs={running} />
+        </div>
+      )}
       <div className="detailpart">
         <PanelTitle>成员状态</PanelTitle>
         <div className="grid grid-cols-2 gap-x-6 gap-y-3">
@@ -113,7 +210,7 @@ function Overview() {
             <span className="flex flex-col text-left gap-0.5 min-w-0">
               <span className="truncate">{p.title}</span>
               <span className="text-[12px] text-muted">
-                {byId[p.assigneeId].name} · {stateNames[p.status]}
+                {byId[p.assigneeId].name} · {taskState(p)}
               </span>
             </span>
             <CaretRight className="text-muted ml-auto shrink-0" />
@@ -151,8 +248,12 @@ function Profile({ m }) {
   const { data, byId, select } = useDesk();
   const d = data.departments.find((x) => x.id === m.departmentId);
   const parent = m.kind === 'project' ? null : byId[m.kind === 'lead' ? data.project.leadId : d.leadId];
-  const assigned = data.packs.filter((p) => p.assigneeId === m.id);
-  const pending = data.packs.filter((p) => p.status === 'review' && p.reviewerId === m.id);
+  const assigned = tasksFor(data, byId, m);
+  const manager = m.kind !== 'worker';
+  const review = m.activity?.kind === 'review' && data.packs.find((p) => p.id === m.activity.packId);
+  const pending = data.packs.filter(
+    (p) => p.status === 'review' && p.reviewerId === m.id && !assigned.includes(p) && !p.reviewing,
+  );
   return (
     <>
       <div className="detailpart">
@@ -163,13 +264,26 @@ function Profile({ m }) {
             <div className="text-muted text-[13px] truncate">{m.role}</div>
           </div>
           <div className="ml-auto">
-            <Status value={m.status} member />
+            <Status value={m.status} memberId={m.id} activity={m.activity} />
           </div>
         </div>
         <p className="leading-relaxed text-[13px] text-muted">
           {m.description || d?.description || '尚未填写职责'}
         </p>
-        <dl className="mt-4">
+      </div>
+      {m.activity && (
+        <div className="detailpart" data-testid="member-activity">
+          <PanelTitle>当前工作</PanelTitle>
+          {review && <BoxLink p={review} />}
+          {m.activity.note && <p className="text-[13px] mt-2 break-words">{m.activity.note}</p>}
+          <p className="subtle mt-2">
+            {review && '第 ' + m.activity.revision + ' 版 · '}更新于 {time(m.activity.updatedAt)}
+          </p>
+        </div>
+      )}
+      {manager && <TeamProgress m={m} packs={assigned} />}
+      <div className="detailpart">
+        <dl>
           <dt>所属部门</dt>
           <dd>{d?.name || '项目组'}</dd>
           <dt>汇报对象</dt>
@@ -182,8 +296,10 @@ function Profile({ m }) {
               '你'
             )}
           </dd>
-          <dt>推理强度</dt>
-          <dd className="mono">{effortLabel[m.effort]}</dd>
+          <dt>建议推理强度</dt>
+          <dd title="成员登记的派工建议，实际强度以 Codex 本轮设置为准">
+            {effortLabel[m.effort]} <span className="mono text-muted">{m.effort}</span>
+          </dd>
           <dt>Codex 会话</dt>
           <dd>
             {m.sessionId ? (
@@ -212,34 +328,38 @@ function Profile({ m }) {
           ))}
         </div>
       )}
-      <div className="detailpart">
-        <PanelTitle>
-          负责的任务 <span className="count">{assigned.length}</span>
-        </PanelTitle>
-        {assigned.length ? (
-          assigned.map((p) => <BoxLink p={p} key={p.id} />)
-        ) : (
-          <p className="text-[13px] text-muted">还没有分配任务</p>
-        )}
-      </div>
+      {!manager && (!!assigned.length || (!m.activity && !pending.length)) && (
+        <div className="detailpart">
+          <PanelTitle>
+            负责的任务 <span className="count">{assigned.length}</span>
+          </PanelTitle>
+          {assigned.length ? (
+            assigned.map((p) => <BoxLink p={p} key={p.id} showUpdate />)
+          ) : (
+            <p className="text-[13px] text-muted">还没有分配任务</p>
+          )}
+        </div>
+      )}
     </>
   );
 }
 function MemberLine({ m, onSelect, top = false }) {
-  const { data, member } = useDesk();
-  const running = data.packs.find((p) => p.assigneeId === m.id && p.status === 'working');
-  const submitted = data.packs.find(
-    (p) => p.assigneeId === m.id && ['review', 'rework', 'blocked'].includes(p.status),
-  );
-  const pack = running || submitted;
+  const { data, member, byId } = useDesk();
+  const tasks = tasksFor(data, byId, m);
+  const { accepted, total, pct } = summarize(tasks);
+  const manager = m.kind !== 'worker';
+  const pack = !manager && !m.activity && tasks[0]?.status !== 'done' ? tasks[0] : null;
+  const activityTitle = m.activity?.title || m.activity?.note;
+  const running = pack?.status === 'working';
   const s = running ? 'working' : m.status;
   return (
     <button
-      title={m.name + ' · ' + m.role + (pack ? ' · ' + pack.title : '')}
+      title={[m.name, m.role, activityTitle || pack?.title].filter(Boolean).join(' · ')}
       aria-pressed={member?.id === m.id}
       className={'member ' + (top ? 'root-employee ' : '') + (member?.id === m.id ? 'selected' : '')}
       onClick={() => onSelect(m.id)}
     >
+      {s === 'working' && <WorkSheen memberId={m.id} />}
       <div className="relative shrink-0">
         <Avatar m={m} size={top ? 48 : 38} />
         <i className={'dot absolute ' + s} />
@@ -251,12 +371,29 @@ function MemberLine({ m, onSelect, top = false }) {
         </strong>
         <small>{m.role}</small>
       </div>
-      <Status member value={s} />
+      <Status memberId={m.id} value={s} activity={m.activity} />
+      {!manager && activityTitle && (
+        <div className="current-work">
+          <span className="truncate">{activityTitle}</span>
+          {m.activity.revision && <b className="text-muted shrink-0">第 {m.activity.revision} 版</b>}
+        </div>
+      )}
+      {manager && !!total && (
+        <div className="current-work team-work">
+          <span className="truncate">
+            {top ? '项目' : '部门'}已验收 {accepted} / {total}
+          </span>
+          <b className="mono">{pct}%</b>
+          <Progress value={(accepted * 100) / total} />
+        </div>
+      )}
       {pack && (
         <div className={'current-work s-' + pack.status}>
-          <span className="truncate">{pack.title}</span>
-          {running ? <b className="mono">{running.progress}%</b> : <b>{stateNames[pack.status]}</b>}
-          {running && <Progress value={running.progress} />}
+          <span className="truncate">{pack.phase && phaseNames[pack.phase] + ' · '}{pack.title}</span>
+          <b>
+            {!running && taskState(pack)} {(pack.status !== 'todo' || pack.progress > 0) && pack.progress + '%'}
+          </b>
+          {(pack.status !== 'todo' || pack.progress > 0) && <Progress value={pack.progress} />}
         </div>
       )}
     </button>
@@ -300,27 +437,75 @@ function Department({ dep, onSelect }) {
     </section>
   );
 }
-function MapView({ deps, onSelect, lead }) {
+const clampZoom = (value, floor) => Math.min(1.7, Math.max(floor, Math.round(value * 1000) / 1000));
+
+function MapView({ deps, onSelect, lead, views, viewKey }) {
   const { member } = useDesk();
   const area = useRef(),
     tree = useRef(),
+    wheel = useRef(),
     drag = useRef();
-  const [scale, zoom] = useState(null),
+  const [saved] = useState(() => views.get(viewKey));
+  const [scale, zoom] = useState(saved?.scale ?? null),
     [auto, fit] = useState(1);
-  const actual = scale || auto;
-  useEffect(() => {
+  const actual = scale ?? auto;
+  const minZoom = Math.min(0.35, auto, actual);
+  // Remember manual zoom and pan only for this window. A null scale always re-fits on mount.
+  useLayoutEffect(() => {
+    if (saved?.scale != null) area.current.scrollTo(saved.left, saved.top);
+  }, [saved]);
+  useLayoutEffect(() => {
+    const el = area.current;
+    return () => {
+      views.set(viewKey, { ...views.get(viewKey), scale, left: el.scrollLeft, top: el.scrollTop });
+    };
+  }, [views, viewKey, scale]);
+  useLayoutEffect(() => {
+    const anchor = wheel.current;
+    wheel.current = null;
+    if (anchor && actual === anchor.next) {
+      // CSS zoom changes both the tree size and its centered margins.
+      const rect = tree.current.getBoundingClientRect();
+      area.current.scrollBy(rect.left + rect.width * anchor.u - anchor.x, rect.top + rect.height * anchor.v - anchor.y);
+      return;
+    }
     if (!member) return;
     const frame = requestAnimationFrame(() =>
-      tree.current?.querySelector('.member.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
+      tree.current
+        ?.querySelector('.member.selected')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
     );
     return () => cancelAnimationFrame(frame);
   }, [member?.id, actual]);
+  useEffect(() => {
+    const el = area.current;
+    const onWheel = (event) => {
+      const { deltaY, deltaX, deltaMode, clientX: x, clientY: y } = event;
+      if (!deltaY || event.shiftKey || Math.abs(deltaX) > Math.abs(deltaY)) return;
+      event.preventDefault();
+      if (drag.current) return;
+      // One mouse wheel notch is about 100 px or three lines. Preserve fine trackpad deltas.
+      const unit = deltaMode === 0 ? 100 : deltaMode === 1 ? 3 : 1;
+      const delta = Math.sign(deltaY) * Math.min(1, Math.abs(deltaY) / unit);
+      const current = wheel.current?.next ?? actual;
+      const next = clampZoom(current - delta * 0.1, minZoom);
+      if (next === current) return;
+      const rect = tree.current.getBoundingClientRect();
+      wheel.current = { next, x, y, u: (x - rect.left) / rect.width, v: (y - rect.top) / rect.height };
+      zoom(next);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [actual, minZoom]);
   useLayoutEffect(() => {
     const measure = () => {
       const el = area.current;
-      const w = (el.clientWidth - 46) / tree.current.offsetWidth;
-      const h = (el.clientHeight - 36) / tree.current.offsetHeight;
-      fit(Math.min(1.16, Math.max(0.82, Math.min(w, h))));
+      if (!el.clientWidth || !el.clientHeight) return;
+      const padding = getComputedStyle(tree.current.parentElement);
+      const w = el.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight);
+      const h = el.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom);
+      const ratio = Math.min((w - 4) / tree.current.offsetWidth, (h - 4) / tree.current.offsetHeight);
+      fit(Math.max(0.01, Math.min(1.16, Math.floor(ratio * 100) / 100)));
     };
     const ob = new ResizeObserver(measure);
     ob.observe(area.current);
@@ -336,7 +521,12 @@ function MapView({ deps, onSelect, lead }) {
         className="canvas-scroll"
         onPointerDown={(e) => {
           if (e.target.closest('button') || e.button !== 0) return;
-          drag.current = { x: e.clientX, y: e.clientY, l: area.current.scrollLeft, t: area.current.scrollTop };
+          drag.current = {
+            x: e.clientX,
+            y: e.clientY,
+            l: area.current.scrollLeft,
+            t: area.current.scrollTop,
+          };
           area.current.setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
@@ -366,21 +556,25 @@ function MapView({ deps, onSelect, lead }) {
         </div>
       </div>
       <div className="zoomtools floating">
-        <IconButton icon={Minus} label="缩小" onClick={() => zoom(Math.max(0.35, actual - 0.1))} />
+        <IconButton icon={Minus} label="缩小" onClick={() => zoom(clampZoom(actual - 0.1, minZoom))} />
         <button className="mono" title="恢复原始大小（100%）" onClick={() => zoom(1)}>
           {Math.round(actual * 100)}%
         </button>
-        <IconButton icon={Plus} label="放大" onClick={() => zoom(Math.min(1.7, actual + 0.1))} />
+        <IconButton icon={Plus} label="放大" onClick={() => zoom(clampZoom(actual + 0.1, minZoom))} />
         <span className="h-4 border-r border-line mx-1" />
         <IconButton icon={ArrowsOutSimple} label="显示完整架构图" onClick={() => zoom(null)} />
       </div>
     </>
   );
 }
-export default function Org() {
+export default function Org({ views }) {
   const { data, byId, member, select, focusDept, nav } = useDesk();
+  const viewKey = data.project.id + ':' + focusDept;
   const [list, setList] = useState(false),
-    [panel, showPanel] = useState(() => window.innerWidth >= 1150);
+    [panel, showPanel] = useState(() => views.get(viewKey)?.panel ?? window.innerWidth >= 1150);
+  useLayoutEffect(() => {
+    views.set(viewKey, { ...views.get(viewKey), panel });
+  }, [views, viewKey, panel]);
   useEffect(() => {
     if (member) showPanel(true);
   }, [member?.id]);
@@ -432,34 +626,53 @@ export default function Org() {
               <div className="listrow hd">
                 <span>成员</span>
                 <span>部门 / 岗位</span>
-                <span>推理强度</span>
+                <span title="派工时建议使用的推理强度">建议强度</span>
                 <span>状态</span>
               </div>
-              {rows.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => onSelect(m.id)}
-                  className={'listrow ' + (member?.id === m.id ? 'chosen' : '')}
-                >
-                  <span className="flex items-center gap-3 min-w-0">
-                    <Avatar m={m} />
-                    <span className="truncate" title={m.name}>
-                      {m.name}
+              {rows.map((m) => {
+                const tasks = tasksFor(data, byId, m);
+                const { accepted, total } = summarize(tasks);
+                const active = m.kind === 'worker' && tasks[0]?.status !== 'done' && tasks[0];
+                return (
+                  <button
+                    key={m.id}
+                    onClick={() => onSelect(m.id)}
+                    className={'listrow ' + (member?.id === m.id ? 'chosen' : '')}
+                  >
+                    {m.status === 'working' && <WorkSheen memberId={m.id} />}
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Avatar m={m} />
+                      <span className="truncate" title={m.name}>
+                        {m.name}
+                      </span>
                     </span>
-                  </span>
-                  <span className="truncate">
-                    {deps.find((d) => d.id === m.departmentId)?.name || '项目组'} · {m.role}
-                  </span>
-                  <span>{effortLabel[m.effort]}</span>
-                  <span>
-                    <Status member value={m.status} />
-                  </span>
-                </button>
-              ))}
+                    <span className="min-w-0">
+                      <span className="block truncate">
+                        {deps.find((d) => d.id === m.departmentId)?.name || '项目组'} · {m.role}
+                      </span>
+                      {m.activity ? (
+                        <span className="block truncate subtle mt-1">
+                          {m.activity.title || m.activity.note || m.activity.label}
+                        </span>
+                      ) : !!total && (
+                        <span className="block truncate subtle mt-1">
+                          {active
+                            ? taskState(active) + ' ' + active.progress + '% · ' + active.title
+                            : '已验收 ' + accepted + ' / ' + total}
+                        </span>
+                      )}
+                    </span>
+                    <span className="mono" title={'建议推理强度 · ' + effortLabel[m.effort]}>{m.effort}</span>
+                    <span>
+                      <Status memberId={m.id} value={m.status} activity={m.activity} />
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         ) : (
-          <MapView lead={lead} onSelect={onSelect} deps={deps} />
+          <MapView lead={lead} onSelect={onSelect} deps={deps} views={views} viewKey={viewKey} />
         )}
       </div>
       {panel && (

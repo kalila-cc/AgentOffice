@@ -106,6 +106,20 @@ test('approval waits for final dependency acceptance, fires once and omits the p
   assert.equal(events[0].error, false);
 });
 
+test('工作同步期间队列不重复派工，暂停登记后保留原委托', async (t) => {
+  const { queue, cwd, store, packId, second, calls } = fixture(t, { noDependency: true });
+  const self = { actorId: second.id, memberId: second.id };
+  const { activity } = store.call('updateMember', { ...self, activity: 'report', note: '整理验收记录' });
+  queue.enqueue(packId, cwd);
+  assert.match(queue.list()[0].reason, /执行人/);
+  queue.tick();
+  assert.equal(calls.length, 0);
+  store.call('updateMember', { ...self, activity: 'pause', activityId: activity.id });
+  queue.tick();
+  await flush();
+  assert.equal(calls.length, 1);
+});
+
 test('waits for the named member, then an available slot, and launches without polling', async (t) => {
   const { queue, cwd, store, packId, first, second, calls } = fixture(t, { noDependency: true, maxActive: 1 });
   store.call('updateMember', { memberId: second.id, status: 'working' });

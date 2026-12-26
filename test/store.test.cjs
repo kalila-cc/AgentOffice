@@ -296,18 +296,117 @@ function diskFixture(t) {
   });
   return { ...state, file };
 }
+test('动态并行兼容旧库，默认四人自动调节，保留旧自定义值及升级后手动设置的四人', (t) => {
+  const { db, file, projectId, call } = diskFixture(t);
+  const manual = call('createProject', { name: '手动', maxActive: 2 });
+  db.db.exec('ALTER TABLE projects DROP COLUMN autoActive; DROP TABLE officePressure');
+  db.close();
+  const read = new Store(file, { readOnly: true });
+  try {
+    assert.equal(read.call('list').find((p) => p.id === projectId).autoActive, true);
+    assert.equal(read.call('getLimits', { projectId: manual.id }).project.manual, 2);
+    assert.equal(read.db.prepare("SELECT 1 FROM sqlite_master WHERE name='officePressure'").get(), undefined);
+  } finally {
+    read.close();
+  }
+  const updated = new Store(file);
+  try {
+    assert.equal(updated.call('snapshot', { projectId }).project.autoActive, true);
+    updated.call('updateProject', { projectId, maxActive: 4 });
+  } finally {
+    updated.close();
+  }
+  const next = new Store(file, { readOnly: true });
+  try {
+    assert.equal(next.call('getLimits', { projectId }).project.manual, 4);
+    assert.equal(next.call('getLimits', { projectId: manual.id }).project.manual, 2);
+  } finally {
+    next.close();
+  }
+});
+
+test('动态并行共享整机名额和近期采样，两个项目不能重复使用最后一个名额', (t) => {
+  const { db, file, projectId, call, pack } = diskFixture(t);
+  const other = call('createProject', { name: '第二个项目' });
+  const dep = call('createDepartment', { projectId: other.id, name: '美术' });
+  const m = call('createMember', { departmentId: dep.id, name: '甲', role: '美术' });
+  const w = call('createPack', { projectId: other.id, title: '测试', assigneeId: m.id });
+  const a = pack();
+  const peer = new Store(file);
+  try {
+    const at = Date.now();
+    const samples = [8000, 6000, 4000, 2000, 0].map((age) => ({
+      at: at - age,
+      freeGB: 24,
+      cpuWindow: { rawCpuPct: 16, at: at - age, sampleMs: 2000 },
+    }));
+    db.db.prepare('UPDATE officePressure SET at=?,samples=?').run(at, JSON.stringify(samples));
+    const limits = peer.call('getLimits', { projectId: other.id });
+    assert.equal(limits.window.count, 5);
+    const sensor = peer.capacity;
+    peer.capacity = (input, points) => ({
+      ...sensor(input, points),
+      workers: {
+        active: input.active,
+        available: Math.max(0, 1 - input.active),
+        max: 1,
+        reason: '整机名额已用完',
+      },
+    });
+    call('startPack', { packId: a.id });
+    assert.equal(peer.call('getLimits', { projectId: other.id }).project.available, 0);
+    assert.throws(() => peer.call('startPack', { packId: w.id }), /整机名额/);
+    call('blockPack', { packId: a.id, reason: '等待' });
+    assert.equal(peer.call('startPack', { packId: w.id }).status, 'working');
+    assert.equal(peer.call('getLimits', { projectId }).project.available, 0);
+  } finally {
+    peer.close();
+  }
+});
+
+test('研发标记兼容旧库，只读时不迁移，写入后持久保存已有部门职能', (t) => {
+  const { db, file, projectId, project, dept } = diskFixture(t);
+  db.db.exec('ALTER TABLE projects DROP COLUMN hasDevelopment; ALTER TABLE departments DROP COLUMN discipline');
+  db.close();
+  const read = () => {
+    const view = new Store(file, { readOnly: true, capacity: fixed });
+    try {
+      return view.call('snapshot', { projectId });
+    } finally {
+      view.close();
+    }
+  };
+  assert.equal(read().departments[0].discipline, undefined);
+  const next = new Store(file, { capacity: fixed });
+  try {
+    const old = next.call('snapshot', { projectId });
+    assert.equal(old.project.hasDevelopment, undefined);
+    assert.equal(old.departments[0].discipline, 'auto');
+    next.call('updateProject', { projectId, actorId: project.leadId, hasDevelopment: true });
+    next.call('updateDepartment', { departmentId: dept.id, actorId: project.leadId, discipline: 'other' });
+  } finally {
+    next.close();
+  }
+  const after = read();
+  assert.equal(after.project.hasDevelopment, true);
+  assert.equal(after.departments[0].id, dept.id);
+  assert.equal(after.departments[0].discipline, 'other');
+  assert.equal(after.members.length, 4);
+});
+
 test('桌面只读连接不建库、迁移或写入，可持续读取其他进程的更新', (t) => {
   const { db, call, projectId, file, c, pack } = diskFixture(t);
   const missing = path.join(path.dirname(file), 'missing', 'empty.sqlite');
   assert.throws(() => new Store(missing, { readOnly: true }));
   assert.equal(fs.existsSync(path.dirname(missing)), false);
   db.db.exec(
-    'DROP VIEW currentContext; DROP TABLE officeLimits; DROP INDEX heavy_work; ALTER TABLE packs DROP COLUMN workload',
+    'DROP VIEW currentContext; DROP TABLE officeLimits; DROP TABLE heavyStarts; DROP INDEX heavy_work; ALTER TABLE packs DROP COLUMN workload',
   );
   const view = new Store(file, { readOnly: true, capacity: fixed });
   try {
     const snapshot = () => view.call('snapshot', { projectId, includeContext: true, includeLimits: true });
     assert.deepEqual(snapshot().context, []);
+    assert.equal(view.call('heavyLog', { projectId }).total, 0);
     assert.equal(snapshot().limits.activeHeavy, 0);
     assert.equal(db.db.prepare("SELECT 1 FROM sqlite_master WHERE name='officeLimits'").get(), undefined);
     assert.equal(db.db.prepare("SELECT 1 FROM sqlite_master WHERE name='currentContext'").get(), undefined);
@@ -321,6 +420,7 @@ test('桌面只读连接不建库、迁移或写入，可持续读取其他进�
     const task = pack(c.id, { workload: 'heavy' });
     call('startPack', { packId: task.id });
     assert.equal(snapshot().packs[0].status, 'working');
+    assert.equal(view.call('heavyLog', { projectId, onlyRejected: false }).items[0].outcome, 'started');
     assert.equal(snapshot().limits.activeHeavy, 1);
     assert.equal(snapshot().members.find((m) => m.id === c.id).name, c.name);
   } finally {
@@ -354,6 +454,79 @@ async function raceStarts(file, w1, w2) {
   assert.deepEqual(outcomes.map((v) => v.value.stdout).sort(), ['limited', 'started']);
 }
 
+test('分阶段升级兼容旧库的在途任务，首次只读查看不改表', (t) => {
+  const { db, file, call, pack, projectId, dept, c, d } = diskFixture(t);
+  const running = pack(c.id);
+  const waiting = pack(d.id, { workload: 'heavy' });
+  const args = { packId: running.id, actorId: c.id };
+  call('startPack', args);
+  const original = call('progressPack', { ...args, progress: 42 });
+  db.db.exec('ALTER TABLE packs DROP COLUMN phase; ALTER TABLE packs DROP COLUMN phases');
+  db.close();
+  const view = new Store(file, { readOnly: true, capacity: fixed });
+  try {
+    const snapshot = view.call('snapshot', { projectId, includeLimits: true });
+    assert.deepEqual(snapshot.packs.find((x) => x.id === running.id), original);
+    assert.equal(view.db.prepare("SELECT 1 FROM pragma_table_info('packs') WHERE name='phase'").get(), undefined);
+  } finally {
+    view.close();
+  }
+  const upgraded = new Store(file, { capacity: fixed });
+  try {
+    assert.deepEqual(upgraded.call('getPack', args), original);
+    const plan = { actorId: dept.leadId, phases: ['analysis', 'build'] };
+    assert.throws(() => upgraded.call('updatePack', { ...plan, packId: running.id }), /不可编辑/);
+    assert.equal(upgraded.call('updatePack', { ...plan, packId: waiting.id }).phase, 'analysis');
+    assert.equal(upgraded.call('submitPack', { ...args, output: '原任务交付' }).status, 'review');
+  } finally {
+    upgraded.close();
+  }
+});
+
+test('分阶段基准测试跨项目隔离，其他项目可只读分析，实测受阻后恢复开发', (t) => {
+  const { call, dept, pack, c, d, projectId } = fixture(t);
+  const dev = pack(c.id);
+  const quiet = pack(d.id, { actorId: dept.leadId, phases: ['analysis', 'report'] });
+  const other = call('createProject', { name: '基准采样' });
+  const team = call('createDepartment', { projectId: other.id, name: '架构组', leadName: '架构主管' });
+  const worker = call('createMember', { departmentId: team.id, role: '实测', name: '采样员' });
+  const measure = call('createPack', {
+    projectId: other.id, title: '独立实测', assigneeId: worker.id, actorId: team.leadId, phases: ['benchmark'],
+  });
+  const args = { packId: measure.id, actorId: worker.id };
+  call('startPack', args);
+  assert.equal(call('getLimits', { projectId }).benchmarkActive, true);
+  assert.throws(() => call('startPack', { packId: dev.id }), /性能基准/);
+  const state = call('startPack', { packId: quiet.id });
+  const report = call('progressPack', {
+    actorId: d.id, packId: quiet.id, progress: 60, expectedUpdatedAt: state.updatedAt, nextPhase: 'report',
+  });
+  assert.equal(report.requiresStart, false);
+  call('blockPack', { ...args, reason: '等待样本' });
+  assert.equal(call('startPack', { packId: dev.id }).status, 'working');
+  assert.throws(() => call('startPack', args), /性能基准/);
+  assert.equal(call('heavyLog', { projectId: other.id }).items[0].checks.at(-1).gate, 'benchmark');
+});
+
+test('分阶段交接后不同进程争用同一个重活名额，重开数据库不丢进度', async (t) => {
+  const { db, call, projectId, c, d, dept, pack, file } = diskFixture(t);
+  const pending = [c,d].map((m) => {
+    const w = pack(m.id, { actorId: dept.leadId, phases: ['analysis','build'] });
+    const started = call('startPack', { packId: w.id });
+    return call('progressPack', { packId: w.id, actorId: m.id, expectedUpdatedAt: started.updatedAt,
+      nextPhase: 'build', progress: 44 });
+  });
+  db.close();
+  await raceStarts(file, ...pending);
+  const view = new Store(file,{ readOnly:true, capacity:fixed });
+  try {
+    const snap = view.call('snapshot', { projectId, includeLimits:true });
+    assert.equal(snap.limits.activeHeavy, 1);
+    assert.deepEqual(snap.packs.map((w)=>w.status).sort(), ['todo','working']);
+    assert.ok(snap.packs.every((w) => w.phase === 'build' && w.progress === 44 && w.phases[0] === 'analysis'));
+  } finally { view.close(); }
+});
+
 test('多个独立进程并发抢占最后一个执行名额，重启后保持全部记录', async (t) => {
   const { db, call, projectId, c, d, pack, file } = diskFixture(t);
   call('updateProject', { projectId, maxActive: 1 });
@@ -370,6 +543,84 @@ test('多个独立进程并发抢占最后一个执行名额，重启后保持�
   } finally {
     reopened.close();
   }
+});
+
+test('高负载拒绝保留当时的证据，复测不影响调度，后续启动不抹去拒绝', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { decide } = require('../core/capacity.cjs');
+  let cpuPct = 91,
+    evaluations = 0;
+  const { call, projectId, c, d, pack, snapshot } = fixture(t, ':memory:', (input) => {
+    evaluations++;
+    return decide({
+      ...input,
+      threads: 12,
+      totalGB: 32,
+      freeGB: 20,
+      cpuPct,
+      cpuWindow: { rawCpuPct: 86, sampleMs: 149, at: Date.now() },
+    });
+  });
+  const { id: packId } = pack(c.id, { workload: 'heavy', description: '不要记录任务正文' });
+  const log = (params = {}) => call('heavyLog', { projectId, ...params });
+  const before = snapshot();
+  assert.throws(() => call('startPack', { packId, actorId: d.id }), /仅执行人/);
+  assert.equal(log().total, 0);
+  assert.throws(() => call('startPack', { packId }), { code: 'AO_HEAVY_LIMIT' });
+  assert.deepEqual(snapshot(), before);
+  const first = log().items[0];
+  assert.equal(first.outcome, 'rejected');
+  assert.equal(first.checks[0].gate, 'cpu');
+  const limits = first.checks[0].limits;
+  assert.equal(limits.cpuPct, 91);
+  assert.equal(limits.cpuWindow.rawCpuPct, 86);
+  assert.equal(limits.thresholds.cpuPct, 84);
+  assert.equal(limits.gpu, null);
+  assert.doesNotMatch(JSON.stringify(first), /不要记录|sessionId|session-a/);
+  assert.equal(log({ memberId: d.id }).total, 0);
+  assert.throws(() => log({ projectId: call('createProject', { name: '其他' }).id, packId }), /不属于/);
+  t.mock.timers.tick(7000);
+  assert.equal(log().items[0].samples.length, 6);
+  assert.equal(evaluations, 1);
+  cpuPct = 10;
+  call('startPack', { packId });
+  const later = log({ packId, memberId: c.id });
+  assert.equal(later.total, 1);
+  assert.equal(later.items[0].requestId, first.requestId);
+  assert.ok(later.items[0].untilStartMs >= 0);
+  assert.deepEqual(later.counts, { rejected: 1, started: 1 });
+  assert.deepEqual(log({ onlyRejected: false, offset: 1, limit: 1 }).items, later.items);
+});
+
+test('每个项目的任务启动日志独立保留最近 2000 次，不向项目事件发送拒绝', (t) => {
+  const { db, call, projectId, c, pack, snapshot } = fixture(t, ':memory:', () => ({ maxHeavy: 0 }));
+  const packId = pack(c.id, { workload: 'heavy' }).id;
+  const before = snapshot().events;
+  const other = call('createProject', { name: '另一项目' }).id;
+  db.db.prepare(`
+    WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<2000)
+    INSERT INTO heavyStarts(requestId,projectId,packId,memberId,outcome,checkedAt,details)
+    SELECT 'old-' || x,CASE WHEN x=0 THEN ? ELSE ? END,?,?,'rejected','2026-01-01','{}' FROM n
+  `).run(other, projectId, packId, c.id);
+  assert.throws(() => call('startPack', { packId }), { code: 'AO_HEAVY_LIMIT' });
+  assert.equal(call('heavyLog', { projectId }).total, 2000);
+  assert.equal(call('heavyLog', { projectId, offset: 1999 }).items[0].requestId, 'old-2');
+  assert.equal(call('heavyLog', { projectId: other }).total, 1);
+  assert.deepEqual(snapshot().events, before);
+});
+
+test('项目并发和硬件名额分别计数，普通任务不写入高负载日志', (t) => {
+  const { call, projectId, c, d, pack } = fixture(t);
+  call('updateProject', { projectId, maxActive: 1 });
+  const ordinary = pack(c.id);
+  const heavy = pack(d.id, { workload: 'heavy' });
+  call('startPack', { packId: ordinary.id });
+  assert.throws(() => call('startPack', { packId: heavy.id }), { code: 'AO_PROJECT_LIMIT' });
+  const log = call('heavyLog', { projectId, onlyRejected: false });
+  assert.equal(log.total, 1);
+  assert.equal(log.items[0].checks[0].gate, 'project_limit');
+  assert.equal(log.items[0].checks[0].projectActive, 1);
+  assert.equal(log.items[0].checks[0].limits, null);
 });
 
 test('跨项目、跨进程的重活限额原子生效，普通任务不受影响，阻塞或提交释放名额', async (t) => {

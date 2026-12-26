@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const allowed = new Set([
   'load',
   'context',
+  'heavyLog',
   'previewStatus',
   'registration',
   'config',

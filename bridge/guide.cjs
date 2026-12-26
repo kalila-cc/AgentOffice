@@ -12,6 +12,7 @@ const file = path.resolve(app, packaged ? '../..' : '.', 'README.ai.md');
 // Topic IDs are the public API. The actual instructions live in README.ai.md.
 const chapters = {
   project: '项目负责人',
+  engineering: '研发项目的质量组与架构组',
   sessions: '独立会话的创建与复用',
   context: '共享上下文',
   department: '部门主管',

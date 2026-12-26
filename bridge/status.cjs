@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { projectCapacity, phaseSummary, phaseHold, quietPhase, usesSlot } = require('../core/store.cjs');
 const tag = (value) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 16);
 const brief = (s, n = 120) => (s.length <= n ? s : s.slice(0, n - 1) + '…');
 const page = (rows, n) => ({ total: rows.length, items: rows.slice(0, n) });
@@ -45,20 +46,85 @@ function packSummary(p) {
     title: brief(p.title, 72),
     assigneeId: p.assigneeId,
     workload: p.workload,
+    ...phaseSummary(p),
     status: p.status,
     progress: p.progress,
     ...(p.feedback && ['blocked', 'rework'].includes(p.status) ? { feedback: brief(p.feedback) } : {}),
   };
 }
 
+// Infer only to prompt a review of unclassified teams. A name is not a staffing decision.
+function engineeringPlan({ project, departments, members }) {
+  if (project.hasDevelopment === false) return;
+  const inferred = (d) => !d.discipline || d.discipline === 'auto';
+  const developing = /研发|软件开发|程序开发|前端|后端|客户端开发|服务端开发|程序员|开发工程师|^开发[组部]?$|\b(?:engineering|development|developer)\b/i;
+  const candidates = {
+    quality: /质量|质保|测试|\b(?:qa|testing|quality)\b/i,
+    architecture: /架构|\barchitecture\b/i,
+  };
+  const byId = new Map(departments.map((d) => [d.id, d]));
+  if (
+    !project.hasDevelopment &&
+    !departments.some((d) => d.discipline === 'development' || (inferred(d) && developing.test(d.name))) &&
+    !members.some((m) => {
+      const d = byId.get(m.departmentId);
+      return d && inferred(d) && m.kind === 'worker' && developing.test(m.role);
+    })
+  )
+    return;
+
+  // Use the full roster even if the caller requested a single row per page.
+  const teams = new Map();
+  for (const d of departments) {
+    const kind = inferred(d)
+      ? Object.keys(candidates).find((k) => candidates[k].test(d.name))
+      : d.discipline;
+    if (kind === 'quality' || kind === 'architecture')
+      teams.set(d.id, { kind, confirmed: !inferred(d), departmentId: d.id, workers: 0, unbound: 0 });
+  }
+  for (const m of members) {
+    const team = teams.get(m.departmentId);
+    if (!team) continue;
+    if (m.kind === 'worker') team.workers++;
+    if (!m.sessionId) team.unbound++;
+  }
+  function coverage(kind) {
+    const team = [...teams.values()]
+      .filter((t) => t.kind === kind)
+      .sort(
+        (a, b) =>
+          Number(b.confirmed) - Number(a.confirmed) ||
+          Number(!!b.workers) - Number(!!a.workers) ||
+          a.unbound - b.unbound,
+      )[0];
+    if (!team) return { state: 'missing' };
+    const { confirmed, departmentId, workers, unbound } = team;
+    const state = !confirmed ? 'confirm' : !workers ? 'noWorkers' : unbound ? 'unbound' : 'staffed';
+    return { state, departmentId, workers, unbound };
+  }
+  return {
+    source: project.hasDevelopment ? 'declared' : 'inferred',
+    quality: coverage('quality'),
+    architecture: coverage('architecture'),
+    guide: 'engineering',
+  };
+}
+
 function buildStatus(raw, view, limit) {
   const { scope, staff, staffIds, own, related } = view;
   const { project, limits } = raw;
-  const active = raw.members.filter((m) => m.status === 'working').length;
+  const active = raw.members.filter(usesSlot).length;
   const capacity = {
-    active,
-    max: project.maxActive,
-    available: Math.max(0, project.maxActive - active),
+    ...projectCapacity(project, active, limits),
+    ...(limits.window && {
+      sampling: {
+        ...limits.window,
+        cpuPct: limits.cpuPct,
+        freeGB: limits.freeGB,
+        gpuPct: limits.gpu?.busy ?? null,
+        gpuFreeGB: limits.gpu?.free ?? null,
+      },
+    }),
     heavy: {
       active: limits.activeHeavy,
       max: limits.maxHeavy,
@@ -66,6 +132,8 @@ function buildStatus(raw, view, limit) {
       mode: limits.mode,
       ceiling: limits.ceiling,
       reason: limits.reason || '',
+      ...(limits.benchmarkActive && { benchmarkActive: true }),
+      ...(limits.thresholds && { intervalMs: limits.thresholds.heavyIntervalMs }),
       ...(limits.cooldownMs ? { cooldownMs: limits.cooldownMs } : {}),
     },
   };
@@ -89,9 +157,11 @@ function buildStatus(raw, view, limit) {
     name: brief(m.name, 36),
     role: brief(m.role, 36),
     kind: m.kind,
+    effort: m.effort,
     hasSession: Boolean(m.sessionId),
     departmentId: m.departmentId,
     status: m.status,
+    ...(m.activity && { activity: m.activity, registeredStatus: m.registeredStatus }),
     open: workByMember.get(m.id) || 0,
   }));
   const groups = new Map();
@@ -118,12 +188,14 @@ function buildStatus(raw, view, limit) {
   }
   const byId = new Map(staff.map((m) => [m.id, m]));
   const departments = new Map();
+  const checkEffort = [];
   if (scope.type !== 'personal') {
     for (const d of raw.departments) {
       if (!staffIds.has(d.leadId)) continue;
       departments.set(d.id, {
         id: d.id,
         name: brief(d.name, 36),
+        ...(d.discipline && d.discipline !== 'auto' ? { discipline: d.discipline } : {}),
         leadId: d.leadId,
         workers: 0,
         unbound: 0,
@@ -134,6 +206,11 @@ function buildStatus(raw, view, limit) {
       const d = departments.get(m.departmentId);
       if (!d) continue;
       if (m.kind === 'worker') d.workers++;
+      // Only a declared development team qualifies. Never infer a member's
+      // workload or change an explicit choice based on a job title.
+      if (d.discipline === 'development' && m.kind === 'worker' && m.effort !== 'xhigh') {
+        checkEffort.push({ memberId: m.id, name: brief(m.name, 36), effort: m.effort });
+      }
       if (!m.sessionId) d.unbound++;
     }
   }
@@ -180,9 +257,10 @@ function buildStatus(raw, view, limit) {
     if (missing.length) continue;
     let reason;
     if (project.archived) reason = '项目已归档';
+    else if (byId.get(p.assigneeId)?.activity) reason = '成员已登记其他工作，请勿重复派工';
     else if (busy.has(p.assigneeId)) reason = '成员正在执行其他任务';
-    else if (!capacity.available && byId.get(p.assigneeId)?.status !== 'working')
-      reason = '已达到项目同时工作人数上限';
+    else if (!capacity.available && byId.get(p.assigneeId)?.status !== 'working') reason = capacity.reason;
+    else if (phaseHold(p, limits)) reason = phaseHold(p, limits);
     else if (p.workload === 'heavy' && !capacity.heavy.available)
       reason = capacity.heavy.reason || '高负载任务已达上限';
     if (reason) held.push({ ...row, reason });
@@ -193,24 +271,31 @@ function buildStatus(raw, view, limit) {
   const dispatch = [];
   const chosen = new Set();
   let heavy = false;
+  let benchmark = false, noisy = false;
   const candidates = ready.toSorted(
     (a, b) =>
       Number(!!byId.get(b.assigneeId).sessionId) - Number(!!byId.get(a.assigneeId).sessionId) ||
-      Number(b.status === 'rework') - Number(a.status === 'rework'),
+      Number(b.status === 'rework') - Number(a.status === 'rework') ||
+      Number(!!b.resumePhase) - Number(!!a.resumePhase),
   );
   for (const row of candidates) {
     if (dispatch.length >= Math.min(limit, capacity.available)) break;
     const m = byId.get(row.assigneeId);
     if (chosen.has(m.id) || m.status === 'working' || (heavy && row.workload === 'heavy')) continue;
+    if ((benchmark && !quietPhase(row.phase)) || (noisy && row.phase === 'benchmark')) continue;
+    if (row.phase === 'benchmark') benchmark = true;
+    if (!quietPhase(row.phase)) noisy = true;
     chosen.add(m.id);
     if (row.workload === 'heavy') heavy = true;
     dispatch.push({
       packId: row.id,
       memberId: m.id,
       memberStatus: m.status,
+      thinking: m.effort,
       ...(row.status === 'rework' ? { reason: 'rework' } : {}),
       hasSession: Boolean(m.sessionId),
       workload: row.workload,
+      ...(row.phase && { phase: row.phase, updatedAt: row.updatedAt, resumePhase: !!row.resumePhase }),
     });
   }
   const review = raw.packs
@@ -220,6 +305,8 @@ function buildStatus(raw, view, limit) {
       reviewerId: p.reviewerId,
       revision: p.revision,
       forScope: staffIds.has(p.reviewerId),
+      ...(staffIds.has(p.reviewerId) && { thinking: byId.get(p.reviewerId).effort }),
+      ...(p.reviewing && { inProgress: true }),
     }))
     .sort((a, b) => Number(b.forScope) - Number(a.forScope));
   const unread = raw.reports
@@ -238,12 +325,20 @@ function buildStatus(raw, view, limit) {
     progress,
     capacity,
     working: page(working, limit),
+    activities: page(staff.filter((m) => m.activity).map((m) => m.activity), limit),
+    ...(scope.memberId && byId.get(scope.memberId)?.activity
+      ? { activityHint: '本人用 updateMember 带 activityId 同步 progress 或 pause。验收提交 reviewPack，协调或整理结束用 finish。' }
+      : scope.memberId && scope.type !== 'personal'
+        ? { activityHint: '本人实际协调或集中整理汇报时用 updateMember 登记 activity=coordinate 或 report，结束用 finish。' }
+        : {}),
     blocked: page(blocked, limit),
     unmet: page(unmet, limit),
     review: {
       ...page(review, limit),
       ...(review.some((r) => r.forScope)
         ? {
+            onStart:
+              '指定验收人开始检查前调用 updateMember，actorId 和 memberId 均填自己，activity=review，带 packId 和 expectedRevision。inProgress=true 时勿重复派工。reviewPack 自动结束。',
             onFailure:
               '仅指定验收人用 reviewPack 退回原任务，写明问题和复验标准。一线原执行人返工，旧管理者任务先移交一线，不代修。',
           }
@@ -254,6 +349,13 @@ function buildStatus(raw, view, limit) {
       ? {
           delegation: {
             rule: '仅一线成员可执行。项目负责人和部门主管只查阅、调度、运行现有检查和验收，禁止改源码、测试、配置或素材。',
+            thinking: '创建和继续 Codex 会话时显式传 thinking。开发岗默认 xhigh，纯整理用 medium，质量与架构由负责人判断。登记值不代表实际运行档位。',
+            ...(checkEffort.length && {
+              checkEffort: {
+                ...page(checkEffort, limit),
+                next: '派工前核对研发部门的岗位。开发岗用 updateMember 将 effort 设为 xhigh，再读 dispatch。保留用户指定档位及纯整理岗，不打断在途工作。',
+              },
+            }),
             onIssue:
               '查重后交主管下派。待验收退回原一线成员，进行中补充给原会话，已验收后的新缺陷、公共模块和集成问题也交一线。详见 guide 的 review 章节。',
             ...(needsDelegation.length ? { needsDelegation: page(needsDelegation, limit) } : {}),
@@ -277,9 +379,17 @@ function decisionView(store, args) {
   const view = select(raw, args);
   const { scope, staffIds, related, deps } = view;
   const signature = tag([scope.type, scope.projectId, scope.departmentId, scope.memberId]);
-  const shape = scope.type === 'project' ? 'all' : tag([[...staffIds], [...related], [...deps]]);
-  // The shared heavy limit can recover with no new event in this project.
-  // A single flag in the opaque cursor lets the next natural wake detect it.
+  const engineering = scope.type === 'project' ? engineeringPlan(raw) : undefined;
+  const baseShape = scope.type === 'project'
+    ? (engineering ? tag(engineering) : 'all')
+    : tag([[...staffIds], [...related], [...deps]]);
+  const activities = raw.members.filter((m) => m.activity && (staffIds.has(m.id) || related.has(m.activity.packId)));
+  const shape = activities.length ? tag([baseShape, activities.map((m) => m.activity.id)]) : baseShape;
+  // Both budgets can recover without a project event. Notify on the next
+  // natural wake only if this scope has a newly dispatchable task.
+  const projectHeld =
+    !projectCapacity(raw.project, raw.members.filter(usesSlot).length, raw.limits)
+      .available && view.own.some((p) => ['todo', 'rework'].includes(p.status));
   const heavyHeld =
     raw.limits.activeHeavy >= raw.limits.maxHeavy &&
     view.own.some(
@@ -288,13 +398,18 @@ function decisionView(store, args) {
         ['todo', 'rework'].includes(p.status) &&
         view.staff.some((m) => m.id === p.assigneeId && m.kind === 'worker'),
     );
+  const isolated = view.own.some(
+    (p) => ['todo', 'rework'].includes(p.status) && phaseHold(p, raw.limits),
+  );
   // A worker receives project-wide notes and notes for the worker's own department
   // even if no task or report addressed to that worker has changed.
   const notes = (raw.context || []).filter(
     (n) => !scope.departmentId || !n.departmentId || n.departmentId === scope.departmentId,
   );
   const revision = notes[0]?.revision || 0;
-  const marker = shape + (revision ? '~c' + revision : '') + (heavyHeld ? '~held' : '');
+  const marker =
+    shape + (revision ? '~c' + revision : '') + (isolated ? '~isolated' : '') +
+    (projectHeld ? '~full' : '') + (heavyHeld ? '~held' : '');
   const cursorFor = (id) => ['v1', signature, marker, id || 'start'].join('.');
   const newest = raw.events[0]?.id;
   if (!args.cursor) {
@@ -304,6 +419,7 @@ function decisionView(store, args) {
       .map(({ id, title, version, departmentId }) => ({ id, title, version, departmentId }));
     return {
       ...buildStatus(raw, view, limit),
+      ...(engineering && { engineering }),
       context: { revision, ...page(index, limit) },
       cursor: cursorFor(newest),
     };
@@ -318,12 +434,20 @@ function decisionView(store, args) {
   const result = { events: [], cursor: cursorFor(newest) };
   // Reassignment or a transfer can move past events out of scope. Signal
   // that a fresh snapshot is needed even when there is no visible new event.
-  const [prevShape, seq] = previous.replace(/~held$/, '').split('~c');
+  const [prevShape, seq] = previous.replace(/~held$/, '').replace(/~full$/, '').replace(/~isolated$/, '').split('~c');
   const since = Number(seq || 0);
   if (!Number.isSafeInteger(since) || since < 0 || since > revision)
     throw Error('上下文游标无效，请重新调用 status');
   if (since !== revision) result.context = { since, revision };
-  if (shape !== prevShape) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status';
+  if (shape !== prevShape) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status 核对成员工作';
+  else if (previous.includes('~isolated') && !isolated && buildStatus(raw, view, view.own.length).dispatch.length)
+    result.refresh = '性能测试的隔离条件已变化，请用 status 核对 dispatch';
+  else if (
+    previous.includes('~full') &&
+    !projectHeld &&
+    buildStatus(raw, view, view.own.length).dispatch.length
+  )
+    result.refresh = '项目恢复可用名额，请用 status 核对 dispatch 后再调度';
   else if (
     previous.endsWith('~held') &&
     !heavyHeld &&

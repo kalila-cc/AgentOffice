@@ -1,5 +1,7 @@
 import { Panorama } from './Art';
+import { WorkSheen } from './WorkSheen';
 import SharedContext from './SharedContext';
+import HeavyLog from './HeavyLog';
 import React, { useState } from 'react';
 import {
   ArrowClockwise,
@@ -32,6 +34,8 @@ import {
   Empty,
   stateNames,
   reportLabels,
+  PhaseBadge,
+  pendingName,
   Person,
   time,
 } from './shared';
@@ -83,7 +87,7 @@ function ProjectList() {
                 {p.description || '暂无项目说明'}
               </p>
               <div className="flex justify-between subtle mt-auto">
-                <span>最多 {p.maxActive} 人同时工作</span>
+                <span>{p.autoActive ? '并行人数自动调节' : '并行人数上限 ' + p.maxActive + ' 人'}</span>
                 <span>{p.createdAt.slice(0, 10)}</span>
               </div>
             </div>
@@ -116,7 +120,7 @@ function ProjectList() {
 function Board({ items }) {
   const { data, byId, viewTask } = useDesk();
   const columns = [
-    ['todo', '待开始'],
+    ['todo', pendingName(items)],
     ['working', '处理中', 'blocked', 'rework'],
     ['review', '待验收'],
     ['done', '已验收'],
@@ -139,12 +143,13 @@ function Board({ items }) {
               const dep = data.departments.find((x) => x.id === assignee?.departmentId);
               return (
                 <button key={p.id} className="task" onClick={() => viewTask(p.id)}>
+                  <WorkSheen task={p} />
                   <div className="flex gap-2 items-center mb-3 text-muted text-xs">
                     <Package size={15} />
                     <span className="truncate">{dep?.name || '项目组'}</span>
-                    {p.workload === 'heavy' && <span className="heavy">高负载</span>}
-                    {extra.includes(p.status) ? (
-                      <Status value={p.status} />
+                    <PhaseBadge p={p} showState={p.status === 'todo'} />
+                    {extra.includes(p.status) || p.reviewing ? (
+                      <Status value={p.status} task={p} />
                     ) : wait ? (
                       <span className="ml-auto" title="需要先验收其他任务">
                         等待其他任务
@@ -157,7 +162,7 @@ function Board({ items }) {
                     {p.title}
                   </strong>
                   <p className="line-clamp-2">{p.description}</p>
-                  {state === 'working' && (
+                  {(state === 'working' || (p.phase && state === 'todo' && p.progress > 0)) && (
                     <div className="flex items-center gap-2 mb-3">
                       <Progress value={p.progress} />
                       <span className="mono text-xs">{p.progress}%</span>
@@ -240,7 +245,7 @@ function PackTable({ review }) {
             >
               {tabs.map((k) => (
                 <option key={k} value={k}>
-                  {stateNames[k] || '全部状态'} · {data.packs.filter((p) => p.status === k || k === 'all').length}
+                  {k === 'todo' ? pendingName(data.packs) : stateNames[k] || '全部状态'} · {data.packs.filter((p) => p.status === k || k === 'all').length}
                 </option>
               ))}
             </Select>
@@ -289,9 +294,10 @@ function PackTable({ review }) {
             const waiting = p.dependsOn.some((id) => data.packs.find((x) => x.id === id)?.status !== 'done');
             return (
               <button className="packrow" key={p.id} onClick={() => viewTask(p.id)}>
+                <WorkSheen task={p} />
                 <span className="flex gap-2 items-center min-w-0">
                   <Package className="text-muted shrink-0" size={18} />
-                  {p.workload === 'heavy' && <b className="heavy">高负载</b>}
+                  <PhaseBadge p={p} />
                   <span className="truncate font-medium" title={p.title}>
                     {p.title}
                   </span>
@@ -306,7 +312,7 @@ function PackTable({ review }) {
                 <Person id={p.assigneeId} />
                 <span className="truncate">{byId[p.reviewerId]?.name || '你'}</span>
                 <span>
-                  <Status value={p.status} />
+                  <Status value={p.status} task={p} />
                 </span>
                 <span className="flex items-center gap-2">
                   <Progress value={p.progress} />
@@ -410,13 +416,26 @@ function Reports() {
 }
 function Log() {
   const { data, viewTask } = useDesk(),
+    [heavy, setHeavy] = useState(false),
     [s, query] = useState(''),
     [cap, limit] = useState(100);
+  const tabs = (
+    <div className="tabs">
+      <button aria-pressed={!heavy} onClick={() => setHeavy(false)}>
+        项目动态
+      </button>
+      <button aria-pressed={heavy} onClick={() => setHeavy(true)}>
+        高负载任务
+      </button>
+    </div>
+  );
+  if (heavy) return <HeavyLog key={data.project.id} tabs={tabs} />;
   const items = data.events.filter((e) => e.text.toLowerCase().includes(s.trim().toLowerCase()));
   return (
     <>
       <div className="toolbar">
-        <span className="text-muted">共 {items.length} 条记录</span>
+        {tabs}
+        <span className="text-muted mr-auto">共 {items.length} 条记录</span>
         <Search placeholder="搜索活动" value={s} update={query} />
       </div>
       <div className="activity">
@@ -672,7 +691,7 @@ function TeamOverview() {
           已绑定 {bound} / {data.members.length} 人
         </span>
       </h2>
-      <p>成员由 Codex 会话协调。关闭此窗口不会中断协作。</p>
+      <p>成员状态由各自的 Codex 会话通过 MCP 主动同步。关闭此窗口不会中断协作。</p>
     </div>
   );
 }
@@ -708,11 +727,25 @@ function LoadGauge({ label, value, detail }) {
 function ResourceUsage() {
   const { data, notify } = useDesk();
   const [limits, setLimits] = useState(data.limits);
-  const { activeHeavy, available, cpuPct, cpuName, cores, threads, freeGB, totalGB, ceiling, reason, gpu, manual } =
-    limits;
+  const budget = limits.project;
+  const interval = (limits.thresholds?.heavyIntervalMs ?? 12000) / 1000;
+  const {
+    activeHeavy,
+    available,
+    cpuPct,
+    cpuName,
+    cores,
+    threads,
+    freeGB,
+    totalGB,
+    ceiling,
+    reason,
+    gpu,
+    manual,
+  } = limits;
   async function update() {
     try {
-      setLimits(await window.office.call('resources', { demo: data.demo }));
+      setLimits(await window.office.call('resources', { demo: data.demo, projectId: data.project.id }));
     } catch (e) {
       notify(e.message, true);
     }
@@ -725,23 +758,53 @@ function ResourceUsage() {
   return (
     <div className="resources">
       <div className="flex gap-3 items-center justify-between flex-wrap">
+        <h3>项目并行人数</h3>
+        <span className="subtle">
+          {data.project.autoActive ? '自动调节' : '手动上限 ' + data.project.maxActive + ' 人'}
+        </span>
+      </div>
+      <div className="resource-row" data-testid="worker-capacity">
+        <span>
+          已占名额 <b>{budget?.active ?? data.members.filter((m) => m.status === 'working' && (!m.activity || m.kind === 'worker')).length}</b>
+        </span>
+        <span>
+          可新增 <b>{budget?.available ?? '—'}</b>
+        </span>
+        <span>
+          当前上限 <b>{budget?.max ?? '—'}</b>
+        </span>
+      </div>
+      <p>
+        {budget?.reason && budget.reason + '。'}
+        {limits.window?.count >= 3 ? (
+          <>
+            近 {Math.round(limits.window.spanMs / 1000)} 秒 CPU 平均 {limits.window.average}%，可用内存最低{' '}
+            {limits.window.minFreeGB} GB。
+          </>
+        ) : (
+          '采样期间按当前负载安排任务。'
+        )}
+        {budget?.machineMax != null && <>所有项目共用 {budget.machineMax} 个并行名额。</>}
+        一线成员登记验收和整理汇报时占用普通名额，管理者的协调工作不占名额。
+      </p>
+      <div className="flex gap-3 items-center justify-between flex-wrap">
         <h3>高负载任务上限 · {data.demo ? '示例项目' : '所有项目共用'}</h3>
         <span className="subtle">{manual ? '手动上限 ' + manual : '自动调节'}</span>
       </div>
       <div className="resource-row">
         <span>
-          正在运行 <b>{activeHeavy}</b>
+          运行中 <b>{activeHeavy}</b>
         </span>
         <span>
-          当前还可启动 <b>{available}</b>
+          可新增 <b>{available}</b>
         </span>
         <span>
-          最多同时运行 <b>{ceiling}</b>
+          当前上限 <b>{ceiling}</b>
         </span>
       </div>
       <p>
-        {reason && reason + '。'}已有高负载任务运行时，两次启动至少间隔 12
-        秒。电脑繁忙时会延后启动新任务，已有任务继续运行。
+        {reason && reason + '。'}高负载任务也占用并行名额。连续启动的观察间隔当前为 {interval}{' '}
+        秒，随负载调整。 电脑繁忙时只暂停新增任务。
       </p>
       <div className="gauges">
         <LoadGauge label="CPU 负载" value={cpuPct} detail={(cores ? cores + ' 核 · ' : '') + threads + ' 线程'} />
@@ -787,11 +850,6 @@ function ProjectInfo() {
           <CodeSnippet text={p.id} />
         </>
       )}
-      <h3>协作状态</h3>
-      <p>
-        当前 {data.members.filter((m) => m.status === 'working').length} 人工作中，项目并发上限 {p.maxActive}{' '}
-        人。此窗口只展示进度，项目由 Codex 通过 MCP 管理。
-      </p>
       <ResourceUsage key={p.id} />
       <h3>项目数据保存位置</h3>
       <CodeSnippet text={cfg.db} />

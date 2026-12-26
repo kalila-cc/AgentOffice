@@ -2,6 +2,16 @@ const fs = require('node:fs'),
   path = require('node:path'),
   assert = require('node:assert/strict');
 const { _electron: electron } = require('playwright-core');
+const { values: { only }, positionals } = require('node:util').parseArgs({
+  options: { only: { type: 'string' } },
+  allowPositionals: true,
+});
+const scopes = ['activity', 'sync', 'zoom', 'org', 'theme', 'controls', 'boundary', 'resources', 'phases'];
+if (positionals.length > 1 || (only !== undefined && !scopes.includes(only))) {
+  console.error('Usage: desktop-check.cjs [exe] [--only=' + scopes.join('|') + ']');
+  process.exit(1);
+}
+const [executable] = positionals;
 const root = path.resolve(__dirname, '..');
 const db = path.join(root, 'work', 'ui-e2e-' + Date.now(), 'office.sqlite');
 // A desktop test must never read or change the developer's own servers.
@@ -134,8 +144,352 @@ async function verifyTheme(p, theme) {
   assert.deepEqual(info, { theme, saved: theme, iconRight: dark, centered: true, fits: true });
 }
 
+async function verifyAccent(p, mode, width) {
+  const trigger = p.getByRole('button', { name: '主题色', exact: true });
+  const panel = p.locator('#accent-panel');
+  await trigger.click();
+  await panel.waitFor();
+  const box = await panel.boundingBox();
+  assert.ok(box.x >= 0 && box.y >= 38 && box.x + box.width <= width, 'Palette must stay inside the window');
+  const current = () => p.evaluate(() => document.documentElement.dataset.accent);
+  assert.equal(await current(), 'gold');
+  if (process.env.AGENTOFFICE_SCREENSHOTS && width === 1510)
+    await p.screenshot({ path: path.join(root, 'work', 'palette-' + mode + '.png') });
+  const presets = panel.locator('.accent-option');
+  assert.equal(await presets.count(), 6);
+  const fills = new Set();
+  for (const option of await presets.all()) {
+    await option.click();
+    const fill = await p.locator('.team-progress .steps i').first().evaluate((el) => getComputedStyle(el).backgroundImage);
+    assert.match(fill, /linear-gradient/);
+    fills.add(fill);
+    if (process.env.AGENTOFFICE_SCREENSHOTS && width === 1510 && (await current()) === 'blue')
+      await p.screenshot({ path: path.join(root, 'work', 'blue-' + mode + '.png') });
+  }
+  assert.equal(fills.size, 6);
+  const hex = panel.getByLabel('十六进制颜色值');
+  await hex.fill('oops');
+  assert.equal(await current(), 'iris');
+  await panel.getByRole('alert').waitFor();
+  for (const value of ['#ffffff', '000000', '#974cab']) {
+    await hex.fill(value);
+    assert.equal(await current(), 'custom');
+    assert.equal(await panel.getByLabel('选取自定义颜色').inputValue(), '#' + value.slice(-6));
+    const ratio = await p.evaluate(() => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      function luminance(color) {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, (x) =>
+          x < 11 ? x / 3294.6 : ((x / 255 + 0.055) / 1.055) ** 2.4,
+        );
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+      }
+      const ink = luminance(getComputedStyle(document.querySelector('.navlink.active')).color);
+      const bg = luminance(getComputedStyle(document.querySelector('.navlink.active i')).backgroundColor);
+      return Math.max(ink / bg, bg / ink);
+    });
+    assert.ok(ratio >= 4.5, mode + ' ' + value + ' contrast ' + ratio);
+  }
+  await panel.getByText('恢复默认').click();
+  assert.equal(await current(), 'gold');
+  await p.keyboard.press('Escape');
+  await panel.waitFor({ state: 'hidden' });
+}
+
+// A centered flex box can still put the visible Chinese glyphs above the icon.
+async function verifyWaitingLabel(app, p) {
+  const label = p.locator('.tree .member > .s-waiting').last();
+  const width = await label.locator('svg').evaluate((el) => el.getBoundingClientRect().width);
+  const png = await label.screenshot({ animations: 'disabled', scale: 'css' });
+  const offset = await app.evaluate(({ nativeImage }, { png, split }) => {
+    const img = nativeImage.createFromBuffer(Buffer.from(png, 'base64'));
+    const { width, height } = img.getSize();
+    const pixels = img.toBitmap();
+    const midline = (start, end) => {
+      let top = height, bottom = -1;
+      for (let y = 0; y < height; y++) {
+        const gap = 4 * (y * width + split);
+        for (let x = start; x < end; x++) {
+          const j = 4 * (y * width + x);
+          if (Math.abs(pixels[j + 2] - pixels[gap + 2]) < 55) continue;
+          top = Math.min(top, y);
+          bottom = y;
+          break;
+        }
+      }
+      if (bottom <= top) throw Error('No visible status pixels');
+      return (top + bottom) / 2;
+    };
+    return Math.abs(midline(0, split) - midline(split, width));
+  }, { png: png.toString('base64'), split: Math.round(width + 2) });
+  assert.ok(offset <= 1, 'Hourglass and label differ by ' + offset + ' px');
+}
+
+async function verifySweep(card, view) {
+  const sheen = card.locator(':scope > .work-sheen');
+  const sweep = await sheen.evaluate((layer) => {
+    const anim = layer.getAnimations({ subtree: true }).find((a) => a.animationName === 'work-sweep');
+    const style = getComputedStyle(layer);
+    const band = getComputedStyle(layer, '::before').backgroundImage;
+    const colors = [...band.matchAll(/rgba?\((\d+), (\d+), (\d+)/g)];
+    return {
+      transparent: style.backgroundImage === 'none' && style.backgroundColor === 'rgba(0, 0, 0, 0)',
+      neutral: colors.length > 1 && colors.every(([, r, g, b]) => r === g && g === b),
+      hidden: layer.ariaHidden, events: style.pointerEvents, overflow: style.overflow,
+      behind: Number(style.zIndex) < 0, loops: anim?.effect.getTiming().iterations === Infinity,
+    };
+  });
+  assert.deepEqual(sweep, {
+    transparent: true, neutral: true, hidden: 'true', events: 'none', overflow: 'clip', behind: true, loops: true,
+  });
+  const positions = await sheen.evaluate(async (layer) => {
+    const anim = layer.getAnimations({ subtree: true })[0];
+    const { duration, delay } = anim.effect.getTiming();
+    anim.pause();
+    await anim.ready;
+    // Seek in the second cycle to account for the per-member negative delay.
+    return [0, 0.42, 0.85, 0.3].map((phase) => {
+      anim.currentTime = delay + duration * (1 + phase);
+      const band = getComputedStyle(layer, '::before');
+      if (phase === 0.85 && band.opacity !== '0') throw Error('Reflection visible between sweeps');
+      if (phase === 0.3 && Number(band.opacity) !== 0.4) throw Error('Unexpected reflection strength during sweep');
+      const matrix = new DOMMatrixReadOnly(band.transform);
+      return matrix.m41 / layer.clientWidth;
+    });
+  });
+  const [start, right, end, middle] = positions;
+  assert.ok(start < -1 && right > 0 && end > 1 && Math.abs(middle) < 0.2, view);
+  if (process.env.AGENTOFFICE_SCREENSHOTS) {
+    const theme = await card.evaluate((el) => el.ownerDocument.documentElement.dataset.theme);
+    await card.screenshot({ path: path.join(root, 'work', 'sheen-' + view + '-' + theme + '.png') });
+  }
+  await sheen.evaluate((layer) => layer.getAnimations({ subtree: true })[0].play());
+}
+
+async function verifyMemberActivity(app, p, worker) {
+  const readActivity = (selector) =>
+    p.locator(selector).evaluateAll((icons) =>
+      icons.map((icon) => {
+        const label = icon.parentElement;
+        const { top, height } = icon.getBoundingClientRect();
+        const box = label.getBoundingClientRect();
+        return {
+          text: label.textContent,
+          fits: label.scrollWidth <= label.clientWidth && Math.abs(top + height / 2 - box.top - box.height / 2) < 1,
+          loops: icon.getAnimations({ subtree: true }).map((a) => a.animationName).sort(),
+        };
+      }),
+    );
+  await p.emulateMedia({ reducedMotion: 'no-preference' });
+  const zoom = p.locator('.zoomtools .mono');
+  await zoom.click();
+  assert.equal(await zoom.innerText(), '100%');
+  await verifyWaitingLabel(app, p);
+  await p.getByTitle('放大', { exact: true }).click();
+  assert.equal(await zoom.innerText(), '110%');
+  await p.getByTitle('显示完整架构图').click();
+  await p.waitForFunction(() => {
+    const area = document.querySelector('.canvas-scroll');
+    return area.scrollWidth <= area.clientWidth + 1 && area.scrollHeight <= area.clientHeight + 1;
+  });
+  await zoom.click();
+  assert.equal(await zoom.innerText(), '100%');
+  const cards = await readActivity('.tree .member-activity');
+  const activeCount = cards.filter((c) => c.text === '工作中').length;
+  assert.equal(await p.locator('.tree .work-sheen').count(), activeCount);
+  assert.equal(await p.locator('.member:not(:has(.s-working)) .work-sheen').count(), 0);
+  await verifySweep(worker, 'card');
+  assert.ok(cards.some((c) => c.text === '工作中') && cards.some((c) => c.text === '等待中'));
+  const working = await worker.evaluate((el) => ({
+    label: getComputedStyle(el.querySelector('.status')).color,
+    bars: getComputedStyle(el.querySelector('.work-bars rect')).fill,
+    dot: getComputedStyle(el.querySelector('.dot')).backgroundColor,
+    task: getComputedStyle(el.querySelector('.current-work')).color,
+  }));
+  assert.equal(working.label, working.bars);
+  assert.equal(working.dot, working.task);
+  assert.notEqual(working.label, working.task);
+  const sleep = await p.locator('.tree .member:has(.s-sleeping)').first().evaluate((el) => ({
+    label: getComputedStyle(el.querySelector('.s-sleeping')).color,
+    icon: getComputedStyle(el.querySelector('.s-sleeping svg')).color,
+    dot: getComputedStyle(el.querySelector('.dot')).backgroundColor,
+  }));
+  assert.equal(sleep.label, sleep.icon);
+  assert.equal(sleep.label, sleep.dot);
+  const [red, green, blue] = sleep.label.match(/\d+/g).map(Number);
+  assert.ok(blue > red && red > green, 'Sleeping should be purple');
+  const sand = await p.locator('.tree .hourglass').first().evaluate((el) =>
+    el.getAnimations({ subtree: true }).map((a) => a.effect.getTiming().duration),
+  );
+  assert.deepEqual(sand, [3200, 3200, 3200, 3200]);
+  for (const card of cards) {
+    assert.ok(card.fits, card.text);
+    assert.deepEqual(
+      card.loops,
+      card.text === '工作中'
+        ? ['work-beat', 'work-beat', 'work-beat']
+        : ['glass-turn', 'sand-drain', 'sand-fill', 'sand-flow'],
+    );
+  }
+  assert.equal(await p.locator('.tree .member-activity:not([aria-hidden="true"])').count(), 0);
+  await worker.click();
+  await p.locator('.inspector .work-bars').waitFor();
+  await verifySweep(p.locator('.inspector .boxlink:has(.s-working)').first(), 'detail');
+  assert.equal(await p.locator('.inspector .boxlink .member-activity').count(), 0);
+  await p.getByRole('button', { name: '成员列表', exact: true }).click();
+  const rows = await readActivity('.listrow .member-activity');
+  assert.equal(await p.locator('.listrow .work-sheen').count(), activeCount);
+  assert.equal(rows.length, cards.length);
+  assert.ok(rows.every((row) => row.fits));
+  await p.locator('.listrow').filter({ has: p.locator('.hourglass') }).first().click();
+  await p.locator('.inspector .hourglass').waitFor();
+  await p.emulateMedia({ reducedMotion: 'reduce' });
+  assert.ok(await p.locator('.work-sheen').evaluateAll((layers) =>
+    layers.length > 0 && layers.every((layer) => !layer.getAnimations({ subtree: true }).length)));
+  const reduced = await readActivity('.member-activity');
+  assert.equal(reduced.length, rows.length + 1);
+  assert.ok(reduced.every((row) => row.fits && !row.loops.length));
+  await p.emulateMedia({ reducedMotion: null });
+  await p.getByRole('button', { name: '架构图', exact: true }).click();
+  await p.getByTitle('显示完整架构图').click();
+}
+
+async function expectFullTree(p) {
+  await p.waitForFunction(() => {
+    const area = document.querySelector('.canvas-scroll');
+    return area && area.scrollWidth <= area.clientWidth + 1 && area.scrollHeight <= area.clientHeight + 1;
+  });
+}
+
+async function verifyWheelZoom(p) {
+  const zoom = p.locator('.zoomtools .mono');
+  const canvas = p.locator('.canvas-scroll');
+  const expectScale = (pct) =>
+    p.waitForFunction((value) => document.querySelector('.zoomtools .mono').textContent === value, pct + '%');
+  const wheelAt = async (el, delta) => {
+    const box = await el.boundingBox();
+    await p.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.55);
+    await p.mouse.wheel(0, delta);
+  };
+  const burst = (deltaY, count) =>
+    canvas.evaluate((el, { deltaY, count }) => {
+      const r = el.getBoundingClientRect();
+      const point = { clientX: r.left + r.width * 0.6, clientY: r.top + r.height * 0.55 };
+      for (let i = 0; i < count; i++)
+        el.dispatchEvent(new WheelEvent('wheel', { ...point, deltaY, cancelable: true }));
+    }, { deltaY, count });
+  await expectFullTree(p);
+  const initial = await zoom.innerText();
+  await zoom.click();
+  await expectScale(100);
+  await wheelAt(canvas, -100);
+  await expectScale(110);
+  await wheelAt(canvas, 100);
+  await expectScale(100);
+  await burst(-100, 5);
+  await expectScale(150);
+  const atPointer = () => canvas.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const tree = el.querySelector('.tree').getBoundingClientRect();
+    return [(box.left + box.width * 0.6 - tree.left) / tree.width, (box.top + box.height * 0.55 - tree.top) / tree.height];
+  });
+  const before = await atPointer();
+  await wheelAt(canvas, -100);
+  await expectScale(160);
+  const after = await atPointer();
+  assert.ok(after.every((v, i) => Math.abs(v - before[i]) < 0.003), 'Wheel zoom lost the pointer position');
+  const offset = () => canvas.evaluate((el) => [el.scrollLeft, el.scrollTop]);
+  const position = await offset();
+  assert.ok(position.some((v) => v > 0));
+  const switchPage = async () => {
+    await p.locator('.sidebar').getByTitle('任务', { exact: true }).click();
+    await canvas.waitFor({ state: 'detached' });
+    await p.locator('.sidebar').getByTitle('组织架构', { exact: true }).click();
+    await canvas.waitFor();
+  };
+  await switchPage();
+  await expectScale(160);
+  assert.deepEqual(await offset(), position);
+  await p.getByRole('button', { name: '成员列表', exact: true }).click();
+  await p.getByRole('button', { name: '架构图', exact: true }).click();
+  await expectScale(160);
+  assert.deepEqual(await offset(), position);
+  await p.getByLabel('查看部门').selectOption({ label: '美术部' });
+  await expectFullTree(p);
+  await zoom.click();
+  await switchPage();
+  await expectScale(100);
+  assert.equal(await p.locator('.dept').count(), 1);
+  await p.getByTitle('显示完整架构图').click();
+  await expectFullTree(p);
+  await p.getByLabel('查看部门').selectOption('');
+  await expectScale(160);
+  assert.deepEqual(await offset(), position);
+  await burst(-100, 4);
+  await expectScale(170);
+  await burst(100, 20);
+  await expectScale(35);
+  await zoom.click();
+  await expectScale(100);
+  await p.getByTitle('显示完整架构图').click();
+  await expectFullTree(p);
+  await expectScale(parseInt(initial, 10));
+  const fit = parseInt(await zoom.innerText(), 10);
+  await wheelAt(canvas, -100);
+  await expectScale(fit + 10);
+  await zoom.click();
+  await expectScale(100);
+  const side = p.locator('.detailscroll');
+  if (await side.count()) {
+    await side.evaluate((el) => el.scrollTo(0, 0));
+    await wheelAt(side, 100);
+    await p.waitForFunction(() => document.querySelector('.detailscroll').scrollTop > 0);
+    assert.equal(await zoom.innerText(), '100%');
+  }
+  await p.getByTitle('显示完整架构图').click();
+  await switchPage();
+  await expectFullTree(p);
+  await expectScale(fit);
+}
+
+async function verifyCardHover(card, target = card) {
+  const read = () =>
+    card.evaluate(async (el) => {
+      await Promise.allSettled(el.getAnimations().map((a) => a.finished));
+      const { backgroundColor, backgroundImage, border, boxShadow, outline } = getComputedStyle(el);
+      return { backgroundColor, surface: { backgroundImage, border, boxShadow, outline } };
+    });
+  const before = await read();
+  await target.hover();
+  const after = await read();
+  assert.deepEqual(after.surface, before.surface, 'Hover must preserve borders, shadows and selection gradients');
+  assert.notEqual(after.backgroundColor, before.backgroundColor, 'Hover must tint the card');
+}
+
+async function pressRole(p, target) {
+  await target.hover();
+  const read = () => target.evaluate(async (button) => {
+    const card = button.closest('.boss') || button;
+    const transitions = card.getAnimations({ subtree: true }).filter((a) => a instanceof CSSTransition);
+    await Promise.allSettled(transitions.map((a) => a.finished));
+    const { backgroundColor, backgroundImage, border, boxShadow } = getComputedStyle(card);
+    const parts = [button, ...button.querySelectorAll('.avatar, .persontext, .status, .current-work, .progress')];
+    return { backgroundColor, backgroundImage, border, boxShadow, bounds: parts.map((el) => el.getBoundingClientRect().toJSON()) };
+  });
+  const { backgroundColor: hover, ...before } = await read();
+  await p.mouse.down();
+  try {
+    const { backgroundColor: pressed, ...during } = await read();
+    assert.deepEqual(during, before, 'Pressing a role must preserve its layout, edges and gradient');
+    assert.notEqual(pressed, hover, 'Pressing a role should tint its background');
+  } finally {
+    await p.mouse.up();
+  }
+}
+
 // Compare rendered edges in CSS pixels. Functional clicks alone missed a 39 px select next to a 31 px button.
-async function verifyControlRows(app, p) {
+async function verifyViews(app, p) {
   const changePage = async (name) => p.locator('.sidebar').getByTitle(name, { exact: true }).click();
   const resize = async (width, height) => {
     await app.evaluate(
@@ -176,13 +530,8 @@ async function verifyControlRows(app, p) {
     }
     return boxes;
   }
-  const preview = '.preview-controls select, .preview-controls .btn';
-  const original = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
-  for (const [w, h] of [
-    [1510, 948],
-    [1024, 680],
-  ]) {
-    await resize(w, h);
+  async function controls(w) {
+    const preview = '.preview-controls select, .preview-controls .btn';
     for (const next of ['浅色', '深色']) {
       await changePage('任务');
       await p.locator('.task').first().waitFor();
@@ -240,25 +589,187 @@ async function verifyControlRows(app, p) {
     await row('.toolbar select', 1);
     await changePage('任务');
     await row('.toolbar select, .toolbar .search, .toolbar .mode-switch', 4);
+    if (process.env.AGENTOFFICE_SCREENSHOTS && w === 1510) {
+      await p.locator('.toast').waitFor({state: 'hidden'});
+      await p.screenshot({ path: path.join(root, 'work', 'board.png') });
+    }
     await changePage('验收中心');
     await row('.toolbar .tabs button:first-child, .toolbar .search, .toolbar select', 3);
     await changePage('组织架构');
     await row('.map-tools .mode-switch, .map-tools select', 2);
-    console.log('Dropdown alignment, keyboard selection, long labels and refresh checked at', w, h);
   }
-  await resize(...original);
+  async function org(w) {
+    const owner = p.locator('.root-employee');
+    const checkOwner = async (pressed) => {
+      assert.equal(await owner.getAttribute('aria-pressed'), String(pressed));
+      const style = await owner.evaluate((el) => {
+        const { borderStyle, outlineStyle, backgroundImage } = getComputedStyle(el);
+        return { borderStyle, outlineStyle, backgroundImage };
+      });
+      assert.equal(style.borderStyle, 'none', 'Project lead card has a border');
+      assert.equal(style.outlineStyle, 'none', 'Mouse interaction added an outline');
+      assert.match(style.backgroundImage, /linear-gradient/);
+    };
+    await owner.click();
+    const project = p.locator('.team-progress');
+    await project.getByText('项目进度', { exact: true }).waitFor();
+    assert.equal(await project.getByRole('progressbar').getAttribute('aria-valuenow'), '33');
+    assert.match(await p.locator('.project-pulse').innerText(), /4 \/ 12/);
+    assert.equal(await project.locator('.boxlink').count(), 3);
+    if (process.env.AGENTOFFICE_SCREENSHOTS) {
+      await p.locator('.toast').waitFor({state: 'hidden'});
+      await p.screenshot({ path: path.join(root, 'work', 'org-' + w + '.png') });
+    }
+    await project.getByText('查看全部 8 项').click();
+    assert.equal(await project.locator('.boxlink').count(), 8);
+    assert.ok(await p.locator('.pagehead').evaluate((el) => el.scrollWidth <= el.clientWidth));
+    const department = p.locator('.dept').nth(1);
+    const boss = department.locator('.boss');
+    const worker = department.locator('.twig .member').first();
+    await boss.locator('.member').click();
+    await project.getByText('部门进度', { exact: true }).waitFor();
+    for (const mode of ['light', 'dark']) {
+      await p.getByRole('switch', { name: '深色模式' }).click();
+      await verifyTheme(p, mode);
+      await checkOwner(false);
+      await verifyCardHover(owner);
+      await checkOwner(false);
+      await pressRole(p, owner);
+      await project.getByText('项目进度', { exact: true }).waitFor();
+      await checkOwner(true);
+      await p.locator('.pagehead h1').hover();
+      await checkOwner(true);
+      if (process.env.AGENTOFFICE_SCREENSHOTS)
+        await p.screenshot({
+          path: path.join(root, 'work', 'owner-' + mode + '-' + w + '.png'),
+          animations: 'disabled',
+        });
+      await verifyCardHover(boss, boss.locator('.member'));
+      await pressRole(p, boss.locator('.member'));
+      await project.getByText('部门进度', { exact: true }).waitFor();
+      const colors = await boss.evaluate(async (card) => {
+        const transitions = card.getAnimations({ subtree: true }).filter((a) => a instanceof CSSTransition);
+        await Promise.allSettled(transitions.map((a) => a.finished));
+        const bg = (el) => getComputedStyle(el).backgroundImage;
+        const surface = bg(card);
+        const neighbor = document.querySelector('.boss:not(:has(.selected))');
+        const selected = getComputedStyle(card);
+        const normal = getComputedStyle(neighbor);
+        const transparent = (selector) => {
+          const style = getComputedStyle(card.querySelector(selector));
+          return style.backgroundImage === 'none' && style.backgroundColor === 'rgba(0, 0, 0, 0)';
+        };
+        return {
+          unified: transparent('.dept-top') && transparent('.member'),
+          gradient: surface.includes('linear-gradient') && surface === bg(document.querySelector('.root-employee')),
+          distinct: surface !== bg(neighbor),
+          sameEdge: selected.border === normal.border && selected.boxShadow === normal.boxShadow,
+          matching: bg(card.querySelector('.progress span')) === bg(document.querySelector('.team-progress .steps i')),
+        };
+      });
+      assert.deepEqual(colors, { unified: true, gradient: true, distinct: true, sameEdge: true, matching: true });
+      await verifyCardHover(worker);
+      assert.equal(await boss.locator('.member').getAttribute('aria-pressed'), 'true');
+      if (process.env.AGENTOFFICE_SCREENSHOTS)
+        await p.screenshot({
+          path: path.join(root, 'work', 'lead-' + mode + '-' + w + '.png'),
+          animations: 'disabled',
+        });
+      await verifyCardHover(boss, boss.locator('.member'));
+      await p.locator('.pagehead h1').hover();
+      if (!only) await verifyAccent(p, mode, w);
+      await pressRole(p, worker);
+      assert.equal(await worker.getAttribute('aria-pressed'), 'true');
+    }
+    await p.getByRole('button', { name: '成员列表', exact: true }).click();
+    await pressRole(p, p.locator('button.listrow').first());
+    await p.getByRole('button', { name: '架构图', exact: true }).click();
+    await p.getByTitle('返回项目概览').click();
+  }
+  const original = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+  for (const [w, h] of [[1510, 948], [1024, 680]]) {
+    await resize(w, h);
+    await p.locator('.root-employee').waitFor();
+    if (!only || only === 'controls') await controls(w);
+    if (!only || only === 'org') await org(w);
+    if (!only || only === 'zoom') await verifyWheelZoom(p);
+    if (only === 'theme') {
+      await p.locator('.boss .member').first().click();
+      for (const mode of ['light', 'dark']) {
+        await p.getByRole('switch', { name: '深色模式' }).click();
+        await verifyTheme(p, mode);
+        await verifyAccent(p, mode, w);
+      }
+      await p.getByTitle('返回项目概览').click();
+    }
+    if (!only || only === 'activity') {
+      if (only) await p.getByRole('switch', { name: '深色模式' }).click();
+      await verifyMemberActivity(app, p, p.locator('.twig .member').filter({ has: p.locator('.work-bars') }).first());
+      await p.getByTitle('返回项目概览').click();
+      if (only === 'activity') {
+        const count = await p.locator('.tree .work-bars').count();
+        await p.emulateMedia({ reducedMotion: 'no-preference' });
+        await changePage('任务');
+        await p.locator('.lane-working .task').first().waitFor();
+        assert.equal(await p.locator('.task .work-sheen').count(), count);
+        assert.equal(await p.locator('.lane:not(.lane-working) .work-sheen').count(), 0);
+        await verifySweep(p.locator('.lane-working .task').first(), 'board');
+        await p.getByRole('button', { name: '列表', exact: true }).click();
+        assert.equal(await p.locator('.packrow .work-sheen').count(), count);
+        await p.getByRole('button', { name: '看板', exact: true }).click();
+        await changePage('组织架构');
+        await p.emulateMedia({ reducedMotion: null });
+      }
+    }
+    console.log('Verified', only || 'desktop views', w, h);
+  }
+  if (!only) await resize(...original);
 }
 (async () => {
-  const exe = process.argv[2]
-    ? path.resolve(process.argv[2])
+  const exe = executable
+    ? path.resolve(executable)
     : path.join(root, 'node_modules/electron/dist/electron.exe');
   const launch = () =>
     electron.launch({
       executablePath: exe,
-      args: process.argv[2] ? [] : [root],
+      args: executable ? [] : [root],
       env: { ...process.env, CODEX_HOME: codexHome, AGENTOFFICE_DB: db },
       timeout: 20000,
     });
+  let staged;
+  if (only === 'sync') {
+    const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+    try {
+      const projectId = s.call('createProject', { name: '验收同步' }).id;
+      const dev = s.call('createDepartment', { projectId, name: '研发组' });
+      const qa = s.call('createDepartment', { projectId, name: '质量组' });
+      const worker = s.call('createMember', { departmentId: dev.id, name: '小雨', role: '工程师' });
+      const memberId = s.call('createMember', { departmentId: qa.id, name: '青栀', role: '桌面与存档审查' }).id;
+      s.call('updateMember', { memberId, status: 'sleeping' });
+      const packId = s.call('createPack', {
+        projectId, title: '存档恢复与异常流程', assigneeId: worker.id, reviewerId: memberId,
+      }).id;
+      s.call('startPack', { packId, actorId: worker.id });
+      s.call('submitPack', { packId, actorId: worker.id, output: '恢复流程自检通过' });
+      staged = { actorId: memberId, memberId, packId, expectedRevision: 1, activity: 'review' };
+    } finally { s.close(); }
+  }
+  if (only === 'phases') {
+    const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+    try {
+      const projectId = s.call('createProject', { name: '分阶段协作' }).id;
+      const dept = s.call('createDepartment', { projectId, name: '研发组' });
+      const worker = s.call('createMember', { departmentId: dept.id, name: '小雨', role: '工程师' });
+      const w = s.call('createPack', {
+        projectId, title: '存档恢复与异常流程', assigneeId: worker.id, actorId: dept.leadId,
+        phases: ['analysis', 'development', 'build', 'verify', 'report'],
+      });
+      staged = { packId: w.id, actorId: worker.id };
+      const start = s.call('startPack', staged);
+      const dev = s.call('progressPack', { ...staged, progress: 20, nextPhase: 'development', expectedUpdatedAt: start.updatedAt });
+      s.call('progressPack', { ...staged, progress: 54, nextPhase: 'build', expectedUpdatedAt: dev.updatedAt });
+    } finally { s.close(); }
+  }
   const app = await launch();
   const errors = [];
   try {
@@ -271,8 +782,122 @@ async function verifyControlRows(app, p) {
       await p.getByRole('heading', { level: 1, name, exact: true }).waitFor();
       await verifyViewer(p);
     };
-    await verifyBoundary(p);
-    await verifyControlRows(app, p);
+    if (!only || only === 'boundary') await verifyBoundary(p);
+    if (only === 'sync') {
+      const card = p.locator('.twig .member').filter({ hasText: '青栀' });
+      const detail = p.getByTestId('member-activity');
+      const wait = { timeout: 6500 };
+      await card.locator('.s-sleeping').waitFor(wait);
+      assert.equal(await card.locator('.work-sheen').count(), 0);
+      await card.click();
+      await p.getByText('待此成员验收').waitFor();
+      await p.locator('.inspector').getByText('建议推理强度', { exact: true }).waitFor();
+      await p.locator('.inspector dd').getByText('xhigh', { exact: true }).waitFor();
+      const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+      const { invoke } = require('../bridge/tools.cjs');
+      try {
+        const { actorId, memberId, packId, expectedRevision } = staged;
+        const { activity } = invoke(s, 'updateMember', staged);
+        await card.locator('.s-working .work-bars').waitFor(wait);
+        await card.getByText('验收中').waitFor();
+        assert.equal(await card.locator('.work-sheen').count(), 1);
+        assert.equal(await p.locator('.tree .work-sheen').count(), 1);
+        await detail.getByText('存档恢复与异常流程').first().waitFor();
+        const note = '正在检查旧版存档';
+        // Shorten the lease in the same commit as progress so the viewer
+        // schedules expiry from a real workflow event, without another write.
+        s.db.exec(`CREATE TEMP TRIGGER shortExpiry AFTER UPDATE OF note ON memberActivities
+          BEGIN UPDATE memberActivities SET expiresAt=strftime('%Y-%m-%dT%H:%M:%fZ','now','+4 seconds')
+          WHERE id=NEW.id; END`);
+        invoke(s, 'updateMember', { actorId, memberId, activity: 'progress', activityId: activity.id, note });
+        await detail.getByText(note).waitFor(wait);
+        assert.equal(await p.getByText('还没有分配任务').count(), 0);
+        await verifyViewer(p);
+        if (process.env.AGENTOFFICE_SCREENSHOTS)
+          await p.screenshot({ path: path.join(root, 'work', 'sync.png') });
+        await card.locator('.s-sleeping').waitFor(wait);
+        assert.equal(await p.locator('.work-sheen').count(), 0);
+        await detail.waitFor({ state: 'hidden' });
+        await p.getByText('待此成员验收').waitFor();
+        invoke(s, 'updateMember', staged);
+        await card.locator('.work-bars').waitFor(wait);
+        await hit('成员列表');
+        await p.locator('.listrow.hd').getByText('建议强度').waitFor();
+        await p.locator('.listrow').filter({ hasText: '青栀' }).getByText('xhigh').waitFor();
+        await p.locator('.listrow').filter({ hasText: '青栀' }).getByText('验收中').waitFor();
+        await hit('架构图');
+        await p.getByTitle('返回项目概览').click();
+        await p.getByText('正在检查第 1 版').waitFor();
+        invoke(s, 'reviewPack', { actorId, packId, expectedRevision, accept: true });
+        await card.locator('.s-sleeping').waitFor(wait);
+        await card.click();
+        await detail.waitFor({ state: 'hidden' });
+        assert.equal(await p.getByText('待此成员验收').count(), 0);
+      } finally { s.close(); }
+    } else if (only === 'phases') {
+      await p.locator('.member').filter({ hasText: '小雨' }).getByText(/待继续.*54%/).waitFor();
+      await visit('任务');
+      await p.locator('.task').getByText('待继续 · 构建').waitFor();
+      await p.locator('.task').click();
+      const detail = p.getByTestId('task-phases');
+      await detail.locator('[aria-current=step]').filter({ hasText: '构建' }).waitFor();
+      assert.equal(await p.locator('dialog[open] .status').first().innerText(), '待继续');
+      assert.equal(await p.locator('dialog[open]').getByText('待开始', { exact: true }).count(), 0);
+      await verifyViewer(p);
+      if (process.env.AGENTOFFICE_SCREENSHOTS)
+        await p.locator('dialog[open]').screenshot({ path: path.join(root, 'work', 'phases.png') });
+      const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+      try {
+        const started = s.call('startPack', staged);
+        const summary = '安装包已生成。正在验证离线启动。';
+        const note = summary + '已逐项核对安装文件和缓存。';
+        s.call('progressPack', { ...staged, progress: 75, nextPhase: 'verify', expectedUpdatedAt: started.updatedAt, note });
+        await detail.locator('[aria-current=step]').filter({ hasText: '高负载验证' }).waitFor({ timeout: 6000 });
+        await p.keyboard.press('Escape');
+        await hit('列表');
+        await p.locator('button.packrow').getByText('高负载验证').waitFor();
+        await visit('组织架构');
+        const card = p.locator('.inspector .boxlink');
+        const brief = card.getByText(summary, { exact: true });
+        await brief.waitFor();
+        const full = '构建完成，已进入高负载验证 · ' + note;
+        assert.equal(await brief.getAttribute('title'), full);
+        if (process.env.AGENTOFFICE_SCREENSHOTS)
+          await card.screenshot({ path: path.join(root, 'work', 'brief.png') });
+        await card.click();
+        await p.locator('dialog[open]').getByText('工作记录', { exact: true }).click();
+        await p.locator('dialog[open] details').getByText(full).waitFor();
+        await p.keyboard.press('Escape');
+        const single = '已核对离线启动时的各项配置和资源文件，接下来继续测试启动时遇到网络中断的情况';
+        s.call('progressPack', { ...staged, progress: 80, note: single });
+        await card.getByTitle(single).waitFor({ timeout: 6000 });
+        assert.equal(await card.getByTitle(single).innerText(), '已核对离线启动时的各项配置和资源文件…');
+        const short = '离线启动正常。';
+        const verified = s.call('progressPack', { ...staged, progress: 90, note: short });
+        await card.getByText(short, { exact: true }).waitFor({ timeout: 6000 });
+        const legacy = '已完成安装文件及各项配置的逐项核对并检查网络中断时的启动流程与恢复方式';
+        s.call('progressPack', {
+          ...staged, progress: 95, note: legacy, nextPhase: 'report', expectedUpdatedAt: verified.updatedAt,
+        });
+        const stage = '高负载验证完成，已进入整理结果';
+        const fallback = card.getByText(stage, { exact: true });
+        await fallback.waitFor({ timeout: 6000 });
+        assert.equal(await fallback.getAttribute('title'), stage + ' · ' + legacy);
+      } finally { s.close(); }
+    } else if (only === 'resources') {
+      await visit('项目信息');
+      const row = p.getByTestId('worker-capacity');
+      await row.getByText(/当前上限\s*\d+/).waitFor();
+      await p.getByText(/观察间隔当前为 (3|6|12) 秒/).waitFor();
+      await verifyViewer(p);
+      if (process.env.AGENTOFFICE_SCREENSHOTS)
+        await p.locator('.resources').screenshot({ path: path.join(root, 'work', 'resources.png') });
+    } else if (only !== 'boundary') await verifyViews(app, p);
+    if (only) {
+      assert.deepEqual(errors, []);
+      console.log('Passed desktop scope:', only);
+      return;
+    }
     await p.getByRole('switch', { name: '深色模式' }).click();
     await verifyTheme(p, 'light');
     await p.keyboard.press('Control+k');
@@ -329,6 +954,22 @@ async function verifyControlRows(app, p) {
       s.call('progressPack', { packId, progress: 68, note: '进度自动刷新' });
       await dialog.getByText('68%', { exact: true }).waitFor();
       await verifyViewer(p);
+      await p.keyboard.press('Escape');
+      await p.locator('.root-employee').click();
+      const progress = p.locator('.team-progress');
+      await progress.getByText('进度自动刷新').waitFor();
+      assert.doesNotMatch(await p.locator('.inspector').innerText(), /还没有分配任务/);
+      await p.locator('.boss .member').click();
+      await progress.getByText('部门进度', { exact: true }).waitFor();
+      await progress.getByText('68%', { exact: true }).waitFor();
+      s.call('blockPack', { packId, reason: '等待补充素材' });
+      await progress.getByText('等待补充素材').waitFor();
+      await p.locator('.twig .current-work.s-blocked').getByText(/68%/).waitFor();
+      assert.match(await p.locator('.project-pulse').innerText(), /受阻 1/);
+      s.call('startPack', { packId });
+      await progress.getByText('进度自动刷新').waitFor();
+      await progress.locator('.boxlink').click();
+      await dialog.getByText('68%', { exact: true }).waitFor();
       s.call('submitPack', { packId, output: '已交付完整动作' });
       await dialog.getByText('已交付完整动作', { exact: true }).waitFor();
       await verifyViewer(p);
@@ -358,11 +999,64 @@ async function verifyControlRows(app, p) {
       await p.getByLabel('只看未读').check();
       await p.getByText('第一份汇报').waitFor();
       await visit('活动记录');
+      await hit('高负载任务');
+      await p.getByText('暂无被拒的高负载申请').waitFor();
+      const load = require('../core/capacity.cjs');
+      const runHeavy = s.call('createPack', {
+        projectId,
+        title: '批量渲染',
+        assigneeId: member.id,
+        workload: 'heavy',
+      });
+      const cpu = (cpuPct) => () =>
+        load.decide({
+          cpuPct,
+          threads: 12,
+          totalGB: 32,
+          freeGB: 18,
+          cpuWindow: { sampleMs: 150, rawCpuPct: cpuPct },
+        });
+      s.capacity = cpu(92);
+      assert.throws(() => s.call('startPack', { packId: runHeavy.id }), { code: 'AO_HEAVY_LIMIT' });
+      const logItem = p.locator('.heavy-entry');
+      await logItem.getByText('已拒绝', { exact: true }).waitFor();
+      assert.match(await logItem.innerText(), /CPU 达到 92%.*84%/);
+      await logItem.locator('summary').click();
+      await logItem.getByText(/采样时长 150 毫秒/).waitFor();
+      await p.getByLabel('按任务筛选启动记录').selectOption(packId);
+      await p.getByText('暂无被拒的高负载申请').waitFor();
+      await p.getByLabel('按任务筛选启动记录').selectOption(runHeavy.id);
+      await logItem.locator('summary').click();
+      s.capacity = cpu(10);
+      s.call('startPack', { packId: runHeavy.id });
+      await logItem.locator('.heavy-next').waitFor();
+      await logItem.locator('.heavy-series').waitFor({ timeout: 9500 });
+      assert.equal(await logItem.locator('.heavy-series i').count(), 6);
+      await verifyViewer(p);
+      if (process.env.AGENTOFFICE_SCREENSHOTS) {
+        await p.screenshot({ path: path.join(root, 'work', 'heavy-light.png') });
+        await p.getByRole('switch', { name: '深色模式' }).click();
+        await verifyTheme(p, 'dark');
+        await p.screenshot({ path: path.join(root, 'work', 'heavy-dark.png') });
+        await p.getByRole('switch', { name: '深色模式' }).click();
+        await verifyTheme(p, 'light');
+      }
+      await p.getByLabel('只看被拒').uncheck();
+      await logItem.getByText('已启动', { exact: true }).waitFor();
+      assert.equal(await logItem.count(), 2);
+      await logItem.last().getByText('查看任务').click();
+      await dialog.getByText('批量渲染', { exact: true }).waitFor();
+      await p.keyboard.press('Escape');
+      await hit('项目动态');
+      await p.getByLabel('搜索活动').waitFor();
+      const afterHeavy = snapshot();
       await visit('项目信息');
       await p.locator('.resources').waitFor();
       await verifyViewer(p);
       await visit('组织架构');
+      await p.getByText('任务已开始，等待首次进度更新').waitFor();
       await hit('成员列表');
+      await p.locator('.listrow').getByText(/进行中 0% · 批量渲染/).waitFor();
       s.call('createMember', { departmentId: dept.id, name: '另一会话丁', role: '动作师' });
       await p.getByText('另一会话丁', { exact: true }).waitFor();
       await verifyViewer(p);
@@ -374,10 +1068,18 @@ async function verifyControlRows(app, p) {
       assert.ok(!fs.existsSync(path.join(codexHome, 'config.toml')));
       assert.equal(s.call('list').length, 1);
       const after = snapshot();
-      for (const k of ['context', 'reports', 'packs', 'departments']) assert.deepEqual(after[k], before[k]);
+      for (const k of ['context', 'reports', 'departments']) assert.deepEqual(after[k], before[k]);
+      assert.deepEqual(after.packs, afterHeavy.packs);
+      assert.deepEqual(
+        after.packs.find((p) => p.id === packId),
+        before.packs[0],
+      );
       assert.equal(after.members.length, 4);
       assert.equal(after.reports[0].read, false);
       await visit('组织架构');
+      await p.getByRole('button', { name: '主题色', exact: true }).click();
+      await p.getByLabel('十六进制颜色值').fill('#cc6480');
+      await p.keyboard.press('Escape');
       console.log('Read-only IPC, live updates, history, review, reports and resource display verified');
     } finally {
       s.close();
@@ -397,6 +1099,8 @@ async function verifyControlRows(app, p) {
     const p = await two.firstWindow();
     await p.getByText('另一会话丁', { exact: true }).waitFor({ timeout: 6000 });
     await verifyTheme(p, 'light');
+    assert.equal(await p.evaluate(() => document.documentElement.dataset.accent), 'custom');
+    assert.equal(await p.evaluate(() => document.documentElement.style.getPropertyValue('--seed')), '#cc6480');
     console.log('Restart persistence ready', db);
   } finally {
     await two.close();

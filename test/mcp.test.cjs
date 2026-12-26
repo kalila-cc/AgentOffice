@@ -59,15 +59,25 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     assert.deepEqual(responses[3].result, {});
     const tools = responses[4].result.tools;
     assert.match(responses[2].result.instructions, /guide/);
-    assert.equal(tools.length, 23);
+    assert.match(responses[2].result.instructions, /质量组.*架构组/);
+    for (const name of ['createProject', 'updateProject'])
+      assert.equal(tools.find((t) => t.name === name).inputSchema.properties.hasDevelopment.type, 'boolean');
+    for (const name of ['createDepartment', 'updateDepartment'])
+      assert.deepEqual(tools.find((t) => t.name === name).inputSchema.properties.discipline.enum,
+        ['auto', 'development', 'quality', 'architecture', 'other']);
+    assert.equal(tools.length, 24);
     assert.equal(new Set(tools.map((x) => x.name)).size, tools.length);
-    for (const tool of ['guide', 'status', 'changes', 'context'])
+    for (const tool of ['guide', 'status', 'changes', 'context', 'heavyLog'])
       assert.equal(tools.find((t) => t.name === tool).annotations.readOnlyHint, true);
     assert.equal(
       tools.some((t) => t.name === 'setLimits'),
       false,
     );
     assert.equal(tools.find((t) => t.name === 'createPack').inputSchema.properties.workload.default, 'normal');
+    const phases = tools.find((t) => t.name === 'updatePack').inputSchema.properties.phases;
+    assert.ok(phases.items.enum.includes('benchmark'));
+    assert.deepEqual(tools.find((t) => t.name === 'progressPack').inputSchema.properties.nextPhase, phases.items);
+    assert.equal(tools.find((t) => t.name === 'startPack').inputSchema.properties.expectedUpdatedAt.type, 'string');
     assert.deepEqual(tools.find((t) => t.name === 'updatePack').inputSchema.properties.workload.enum, [
       'normal',
       'heavy',
@@ -102,6 +112,7 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
   );
   for (const topic of [
     'project',
+    'engineering',
     'sessions',
     'context',
     'department',
@@ -135,6 +146,11 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     .split('\n')
     .map((line) => JSON.parse(line).result);
   const spec = discovery.tools.find((tool) => tool.name === 'guide');
+  const fields = discovery.tools.find((tool) => tool.name === 'updateMember').inputSchema.properties;
+  assert.deepEqual(fields.activity.enum, ['review', 'coordinate', 'report', 'progress', 'pause', 'finish']);
+  assert.ok(fields.activityId && fields.note && fields.packId && fields.expectedRevision);
+  const progress = discovery.tools.find((tool) => tool.name === 'progressPack').inputSchema.properties;
+  for (const field of [fields.note, progress.note]) assert.match(field.description, /1–2 句.*32 字/);
   assert.equal(spec.annotations.readOnlyHint, true);
   assert.equal(spec.annotations.destructiveHint, false);
   assert.deepEqual(spec.inputSchema.required, []);
@@ -149,10 +165,29 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     assert.equal(result.isError, false);
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual({ topic, title }, directory.topics[i]);
+    if (['workflow', 'worker', 'review', 'workload'].includes(topic)) assert.match(content, /1–2 句.*32 字/);
     if (['project', 'department', 'review'].includes(topic)) {
       assert.match(content, /一线成员/);
       assert.match(content, /不直接改工程|不可亲自修|不代修/);
       assert.doesNotMatch(content, /主管兼任|可自己执行|退回主管，/);
+    }
+    if (topic === 'project') assert.match(content, /engineering.*质量组和架构组/);
+    if (['project', 'department', 'sessions'].includes(topic)) {
+      for (const term of ['xhigh', 'thinking', 'medium', '质量组和架构组']) assert.ok(content.includes(term), term);
+    }
+    if (topic === 'sessions') assert.match(content, /create_thread.*send_message_to_thread/);
+    if (topic === 'status') assert.match(content, /delegation\.checkEffort/);
+    if (topic === 'workflow' || topic === 'review') {
+      for (const word of ['updateMember', 'activityId', 'expectedRevision', 'reviewPack', 'pause', '60 分钟'])
+        assert.ok(content.includes(word), word);
+    }
+    if (topic === 'workload') {
+      for (const term of ['phases', 'progressPack', 'expectedUpdatedAt', 'requiresStart', 'benchmark', 'pauseAfterPhase'])
+        assert.ok(content.includes(term), term);
+    }
+    if (topic === 'engineering') {
+      for (const term of ['reviewerId', 'expectedRevision', '原工程师', '复用', '磁盘', 'saveContext'])
+        assert.ok(content.includes(term), term);
     }
     if (topic === 'review') {
       assert.match(content, /公共模块/);
@@ -212,32 +247,57 @@ function delayedStart(t, windows = 1) {
   const args = { packId: pack.id, actorId: worker.id };
   const start = () => send({ id: 1, method: 'tools/call', params: { name: 'startPack', arguments: args } });
   const status = () => db.call('getPack', { packId: pack.id }).status;
-  return { db, rpc, args, send, start, status, checks: () => checks };
+  const log = (onlyRejected = false) => db.call('heavyLog', { projectId: project.id, onlyRejected });
+  return { db, rpc, args, send, start, status, log, checks: () => checks };
 }
 
 test('MCP 观察期异步等待并重新竞争名额，不占写锁、不阻塞其他请求', async (t) => {
-  const { db, send, start, status, checks } = delayedStart(t, 2);
+  const { db, send, start, status, checks, log } = delayedStart(t, 2);
   const pending = start();
+  assert.deepEqual(log().counts, { deferred: 1 });
+  assert.equal(log(true).total, 0);
   assert.equal(db.db.isTransaction, false);
   assert.equal(status(), 'todo');
   assert.deepEqual(send({ id: 2, method: 'ping' }).result, {});
   assert.equal((await pending).result.structuredContent.status, 'working');
   assert.equal(status(), 'working');
   assert.equal(checks(), 3);
+  assert.deepEqual(log().counts, { started: 1 });
+  assert.deepEqual(
+    log().items[0].checks.map((c) => c.gate),
+    ['cooldown', 'cooldown', null],
+  );
+  assert.equal(log(true).total, 0);
 });
 
-test('开工最多等两个观察期，资源不足直接返回，不留下后台作业', async (t) => {
-  const { db, start, checks, status } = delayedStart(t, 3);
-  assert.match((await start()).result.content[0].text, /未开工/);
+test('同一任务在观察期收到另一次申请，按最终检查顺序关联后续启动记录', async (t) => {
+  const { db, args, start, log } = delayedStart(t);
+  const pending = start();
+  const retry = db.capacity;
+  db.capacity = () => ({ maxHeavy: 0, gate: 'memory', reason: '内存不足' });
+  assert.throws(() => db.call('startPack', args), /内存不足/);
+  db.capacity = retry;
+  assert.equal((await pending).result.isError, false);
+  const list = log();
+  assert.deepEqual(list.counts, { rejected: 1, started: 1 });
+  assert.equal(list.items[0].outcome, 'started');
+  assert.equal(list.items[1].nextStartedAt, list.items[0].checkedAt);
+});
+
+test('任务启动最多等两个观察期，资源不足直接返回，不留下后台作业', async (t) => {
+  const { db, start, checks, status, log } = delayedStart(t, 3);
+  assert.match((await start()).result.content[0].text, /任务未启动/);
+  assert.equal(log(true).total, 1);
+  assert.equal(log(true).items[0].checks.length, 3);
   assert.equal(checks(), 3);
   db.capacity = () => ({ maxHeavy: 0, reason: '内存不足' });
   assert.match(start().result.content[0].text, /内存不足/);
   assert.equal(status(), 'todo');
 });
 
-test('观察期间修改任务、换会话或取消请求均不能开工，断开连接也撤销等待', async (t) => {
+test('观察期间修改任务、换会话或取消请求均不能启动任务，断开连接也撤销等待', async (t) => {
   for (const change of ['edit', 'bind', 'cancel', 'close']) {
-    const { db, rpc, args, start, send, status, checks } = delayedStart(t);
+    const { db, rpc, args, start, send, status, checks, log } = delayedStart(t);
     const pending = start();
     if (change === 'edit') db.call('updatePack', { packId: args.packId, title: '新要求' });
     if (change === 'bind') db.call('updateMember', { memberId: args.actorId, sessionId: 'new' });
@@ -248,6 +308,8 @@ test('观察期间修改任务、换会话或取消请求均不能开工，断�
     else assert.equal(reply, undefined);
     assert.equal(checks(), 1);
     if (change !== 'close') assert.equal(status(), 'todo');
+    if (change !== 'close') assert.equal(log(true).total, 0);
+    if (change === 'edit' || change === 'bind') assert.equal(log().items[0].outcome, 'interrupted');
   }
 });
 
@@ -415,11 +477,20 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     const denied = cli(['startPack', JSON.stringify(encodeArgs)]);
     assert.equal(denied.status, 1);
     assert.match(denied.stderr, /暂时无法开始高负载任务/);
+    const history = await call('heavyLog', { projectId: p2.id });
+    assert.equal(history.total, 1);
+    assert.equal(history.items[0].source, 'cli');
+    assert.equal(history.items[0].checks[0].limits.activeHeavy, 1);
+    assert.deepEqual(history.items[0].running, []);
+    assert.ok(!JSON.stringify(history).includes(render.id));
     const pending = await call('snapshot', { projectId: p2.id, view: 'packs' });
     assert.equal(pending.items[0].status, 'todo');
     assert.equal(pending.items[0].workload, 'heavy');
     await call('blockPack', { packId: render.id, actorId: worker.id, reason: '已停止渲染，等待修订素材' });
     assert.equal(cli(['startPack', JSON.stringify(encodeArgs)]).status, 0);
+    const later = await call('heavyLog', { projectId: p2.id });
+    assert.deepEqual(later.counts, { rejected: 1, started: 1 });
+    assert.ok(later.items[0].untilStartMs >= 0);
   } finally {
     child.stdin.end();
     const [code] = await exit;

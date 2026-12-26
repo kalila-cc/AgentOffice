@@ -1,0 +1,102 @@
+.accent-toggle {
+  anchor-name: --accent-button;
+  color: var(--accent);
+}
+.accent-toggle:has(+ :popover-open) {
+  background: var(--tint);
+}
+#accent-panel {
+  -webkit-app-region: no-drag;
+  position: fixed;
+  position-anchor: --accent-button;
+  inset: calc(anchor(bottom) + 10px) anchor(right) auto auto;
+  margin: 0;
+  width: 296px;
+  padding: 16px;
+  background: var(--card);
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  color: var(--ink);
+  box-shadow:
+    0 12px 36px #100e0a20,
+    var(--shadow);
+  font-size: 13px;
+}
+.accent-option {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px 3px 8px;
+  background: var(--frame);
+  color: var(--body);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: 12px;
+}
+.accent-option:hover {
+  border-color: var(--muter);
+}
+.accent-option[aria-pressed='true'] {
+  color: var(--accent);
+  font-weight: 600;
+  background: var(--highlight) var(--card);
+  border-color: var(--stroke);
+}
+.accent-swatch {
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  color: white;
+  background: linear-gradient(140deg, color-mix(in srgb, var(--swatch) 62%, white), var(--swatch) 80%);
+  box-shadow: inset 0 0 0 1px #0001;
+}
+.accent-option:first-child .accent-swatch {
+  color: #553000;
+}
+.accent-custom {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.accent-custom button[aria-pressed='true'] {
+  color: var(--accent);
+}
+.accent-custom input {
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  height: 30px;
+  background: var(--field);
+}
+.accent-custom input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.accent-custom input[type='color'] {
+  cursor: pointer;
+  width: 32px;
+  padding: 3px;
+}
+.accent-custom input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.accent-custom input::-webkit-color-swatch {
+  border: 0;
+  border-radius: 4px;
+}
+.accent-custom input[type='text'] {
+  width: 94px;
+  padding-inline: 10px;
+  text-transform: uppercase;
+  font-size: 12px;
+}
+@media (max-width: 1150px) {
+  .titlebar .project-name {
+    max-width: 18vw;
+  }
+  .titlebar .findbtn {
+    width: 130px;
+    margin-right: 3px;
+  }
+}

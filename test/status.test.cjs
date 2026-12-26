@@ -36,6 +36,435 @@ function team(t) {
   return { db, write, p, projectId, a, b, m, n, x, join, assign, status, diff, start, submit };
 }
 
+test('推理强度核对按研发部门和角色限定，支持分页，保留明确的档位选择', (t) => {
+  const { db, projectId, p, a, b, m, n, x, status } = team(t);
+  const setDiscipline = (d, discipline) =>
+    invoke(db, 'updateDepartment', { departmentId: d.id, actorId: p.leadId, discipline });
+  setDiscipline(a, 'development');
+  const change = (memberId, effort) => invoke(db, 'updateMember', { memberId, actorId: p.leadId, effort });
+  assert.equal(status(p.leadId).delegation.checkEffort, undefined);
+  assert.equal(change(a.leadId, 'high').effortHint, undefined);
+  assert.match(change(m.id, 'high').effortHint, /xhigh/);
+  change(n.id, 'medium');
+  change(x.id, 'high');
+  const view = status(p.leadId, { limit: 1 });
+  assert.equal(view.delegation.checkEffort.total, 2);
+  assert.equal(view.delegation.checkEffort.items.length, 1);
+  assert.equal(status(m.id).delegation, undefined);
+  assert.equal(status(m.id).members.items[0].effort, 'high');
+  assert.equal(status(n.id).members.items[0].effort, 'medium');
+  assert.deepEqual(status(a.leadId).delegation.checkEffort.items.map((row) => row.memberId), [m.id, n.id]);
+  for (const type of ['quality', 'architecture', 'other', 'auto']) {
+    setDiscipline(b, type);
+    assert.equal(status(b.leadId).delegation.checkEffort, undefined);
+    assert.equal(status(p.leadId).delegation.checkEffort.total, 2);
+  }
+  const added = invoke(db, 'createMember', {
+    actorId: a.leadId, departmentId: a.id, name: '一线开发', role: '研发工程师', effort: 'high',
+  });
+  assert.match(added.effortHint, /xhigh/);
+  assert.equal(status(p.leadId).delegation.checkEffort.total, 3);
+  assert.equal(invoke(db, 'snapshot', { projectId, memberId: added.id }).member.effort, 'high');
+});
+
+test('推理强度随派工、验收和返工带给正确的成员，调整记录不改动执行中的任务', (t) => {
+  const { db, p, b, a, m, x, assign, status, start, submit, diff } = team(t);
+  invoke(db, 'updateDepartment', { departmentId: b.id, actorId: p.leadId, discipline: 'development' });
+  const change = (memberId, effort, actorId) => invoke(db, 'updateMember', { memberId, actorId, effort });
+  change(m.id, 'medium', a.leadId);
+  const pack = assign(x, '应用开发', { reviewerId: m.id, workload: 'normal' });
+  assert.equal(status(b.leadId).dispatch[0].thinking, 'xhigh');
+  change(x.id, 'high', b.leadId);
+  assert.equal(status(p.leadId).dispatch[0].thinking, 'high');
+  start(pack);
+  const before = status(b.leadId);
+  assert.equal(before.delegation.checkEffort.total, 1);
+  assert.equal(change(x.id, 'xhigh', b.leadId).sessionId, x.sessionId);
+  const after = status(b.leadId);
+  assert.equal(after.delegation.checkEffort, undefined);
+  assert.deepEqual(after.working, before.working);
+  assert.equal(after.capacity.active, before.capacity.active);
+  assert.deepEqual(after.dispatch, []);
+  assert.match(diff(before.cursor, b.leadId).events[0].text, /high → xhigh/);
+  submit(pack);
+  assert.equal(status(m.id).review.items[0].thinking, 'medium');
+  assert.equal(status(b.leadId).review.items[0].thinking, undefined);
+  const redo = invoke(db, 'reviewPack', {
+    actorId: m.id, packId: pack.id, expectedRevision: 1, accept: false, feedback: '请补充恢复验证',
+  });
+  assert.equal(redo.handoff.thinking, 'xhigh');
+  assert.equal(status(b.leadId).dispatch[0].thinking, 'xhigh');
+});
+
+test('验收登记由本人发起，进展、暂停、退回和新版复验都同步到成员与调度', (t) => {
+  const { db, write, projectId, p, b, m, x, status, diff, assign, start, submit } = team(t);
+  const self = { memberId: m.id, actorId: m.id };
+  const sync = (activity, args) => invoke(db, 'updateMember', { ...self, activity, ...args });
+  write('updateMember', { ...self, status: 'sleeping' });
+  const w = assign(x, '存档恢复', { reviewerId: m.id });
+  const v1 = { packId: w.id, expectedRevision: 1 };
+  start(w);
+  submit(w);
+  const pending = status(m.id);
+  assert.equal(pending.members.items[0].status, 'sleeping');
+  assert.ok(pending.roles.items[0].freeIds.includes(m.id));
+  assert.match(pending.review.onStart, /updateMember/);
+  assert.equal(pending.review.items[0].inProgress, undefined);
+  const original = status(b.leadId);
+  const result = sync('review', v1);
+  assert.equal(result.status, 'working');
+  assert.equal(result.registeredStatus, 'sleeping');
+  assert.equal(result.activity.label, '验收中');
+  const activityId = result.activity.id;
+  assert.equal(sync('review', v1).activity.id, activityId);
+  assert.match(diff(original.cursor, b.leadId).refresh, /status/);
+  const busy = status(m.id);
+  assert.equal(busy.review.items[0].inProgress, true);
+  assert.equal(busy.roles.items[0].freeIds.length, 0);
+  assert.equal(busy.activities.total, 1);
+  assert.equal(busy.working.total, 0);
+  assert.equal(status(p.leadId).capacity.active, 1);
+  assert.equal(busy.capacity.heavy.active, 0);
+  assert.equal(invoke(db, 'snapshot', { projectId, packId: w.id }).reviewing, true);
+  const note = '已验证旧存档';
+  sync('progress', { activityId, note });
+  assert.equal(status(m.id).activities.items[0].note, note);
+  const next = assign(m, '其他任务');
+  assert.throws(() => start(next), /已登记/);
+  assert.match(status(m.id).held.items[0].reason, /已登记/);
+  assert.equal(status(p.leadId).dispatch.length, 0);
+  assert.throws(() => sync('finish', { activityId }), /reviewPack/);
+  assert.equal(sync('pause', { activityId }).status, 'sleeping');
+  assert.equal(status(m.id).dispatch[0].packId, next.id);
+  assert.equal(sync('review', v1).activity.revision, 1);
+  assert.throws(() => sync('pause', { activityId }), /已结束/);
+  const decision = { ...v1, actorId: m.id, accept: false, feedback: '恢复后需要保留上次位置' };
+  assert.throws(() => invoke(db, 'reviewPack', { ...decision, expectedRevision: 2 }), /expectedRevision|版本/);
+  assert.equal(status(m.id).activities.total, 1);
+  assert.equal(invoke(db, 'reviewPack', decision).status, 'rework');
+  assert.equal(status(m.id).members.items[0].status, 'sleeping');
+  start(w);
+  submit(w);
+  assert.throws(() => sync('review', v1), /expectedRevision/);
+  sync('review', { ...v1, expectedRevision: 2 });
+  invoke(db, 'reviewPack', { ...v1, expectedRevision: 2, actorId: m.id, accept: true });
+  assert.equal(status(m.id).activities.total, 0);
+  assert.equal(status(p.leadId).capacity.active, 0);
+});
+
+test('工作同步校验身份与名额，允许主管在满员时协调，不覆盖原任务状态', (t) => {
+  const { db, write, projectId, p, a, m, n, x, status, assign, start, submit } = team(t);
+  const sync = (id, activity, args) => invoke(db, 'updateMember', { actorId: id, memberId: id, activity, ...args });
+  write('updateProject', { projectId, maxActive: 1 });
+  const w = assign(x, '跨组交付', { reviewerId: m.id });
+  const v = { packId: w.id, expectedRevision: 1 };
+  start(w);
+  assert.throws(() => sync(x.id, 'report'), /正在执行/);
+  submit(w);
+  assert.throws(() => sync(n.id, 'review', v), /指定验收人/);
+  assert.throws(() => sync(m.id, 'review', { ...v, actorId: p.leadId }), /本人/);
+  assert.throws(() => sync(m.id, 'review', { ...v, status: 'working' }), /不能同时/);
+  assert.throws(() => sync(m.id, 'coordinate'), /主管/);
+  const other = assign(n, '另一任务');
+  start(other);
+  assert.throws(() => sync(m.id, 'review', v), /最多允许/);
+  const manager = sync(a.leadId, 'coordinate', { note: '协调验收' });
+  assert.equal(manager.activity.label, '协调中');
+  assert.equal(status(p.leadId).capacity.active, 1);
+  sync(a.leadId, 'finish', { activityId: manager.activity.id });
+  submit(other);
+  sync(m.id, 'review', v);
+  assert.throws(() => sync(m.id, 'report'), /已有其他工作/);
+  assert.throws(() => write('updateMember', { memberId: m.id, sessionId: 'other' }), /先完成或暂停/);
+  assert.throws(() => write('updateProject', { projectId, archived: true }), /正在验收/);
+  const queued = assign(n, '待启动');
+  assert.throws(() => start(queued), /最多允许/);
+  const managerReview = { packId: other.id, expectedRevision: 1 };
+  sync(a.leadId, 'review', managerReview);
+  assert.equal(status(p.leadId).capacity.active, 1);
+  invoke(db, 'reviewPack', { ...managerReview, actorId: a.leadId, accept: true });
+  assert.equal(status(p.leadId).activities.total, 1);
+  assert.equal(status(m.id).members.items[0].status, 'working');
+});
+
+test('验收登记期间自己的交付获通过，结束后采用最新状态', (t) => {
+  const { db, a, m, x, status, assign, start, submit } = team(t);
+  const own = assign(m, '本人的交付');
+  const other = assign(x, '他人的交付', { reviewerId: m.id });
+  for (const w of [own, other]) {
+    start(w);
+    submit(w);
+  }
+  const review = { packId: other.id, actorId: m.id, expectedRevision: 1 };
+  const member = invoke(db, 'updateMember', { ...review, memberId: m.id, activity: 'review' });
+  assert.equal(member.registeredStatus, 'waiting');
+  invoke(db, 'reviewPack', { packId: own.id, actorId: a.leadId, expectedRevision: 1, accept: true });
+  const current = status(m.id).members.items[0];
+  assert.equal(current.status, 'working');
+  assert.equal(current.registeredStatus, 'sleeping');
+  invoke(db, 'reviewPack', { ...review, accept: true });
+  assert.equal(status(m.id).members.items[0].status, 'sleeping');
+});
+
+test('工作同步超时后无心跳释放名额，增量可感知，原任务仍待验收', (t) => {
+  const { db, p, m, x, status, diff, assign, start, submit } = team(t);
+  const w = assign(x, '交付版本', { reviewerId: m.id });
+  start(w);
+  submit(w);
+  const self = { actorId: m.id, memberId: m.id };
+  const { activity } = invoke(db, 'updateMember', { ...self, activity: 'review', packId: w.id, expectedRevision: 1 });
+  assert.equal(Date.parse(activity.expiresAt) - Date.parse(activity.updatedAt), 3600000);
+  const before = status(p.leadId);
+  db.db.prepare('UPDATE memberActivities SET expiresAt=? WHERE id=?').run('2000-01-01T00:00:00.000Z', activity.id);
+  assert.match(diff(before.cursor, p.leadId).refresh, /status/);
+  assert.equal(status(m.id).capacity.active, 0);
+  assert.equal(status(m.id).review.total, 1);
+  assert.equal(status(m.id).review.items[0].inProgress, undefined);
+  assert.throws(() => invoke(db, 'updateMember', { ...self, activity: 'progress', activityId: activity.id, note: '过期' }), /已结束/);
+  const newWork = invoke(db, 'updateMember', { ...self, activity: 'report', note: '合并检查结果' });
+  assert.equal(newWork.activity.label, '整理汇报');
+  invoke(db, 'updateMember', { ...self, activity: 'finish', activityId: newWork.activity.id });
+  assert.equal(status(p.leadId).capacity.active, 0);
+});
+
+test('进度摘要只提醒过长备注，原文、阶段交接和验收登记保持完整', (t) => {
+  const { db, projectId, a, m, n, assign } = team(t);
+  const w = assign(m, '恢复存档', { actorId: a.leadId, reviewerId: n.id, phases: ['analysis', 'development'] });
+  const args = { packId: w.id, actorId: m.id };
+  invoke(db, 'startPack', args);
+  const update = (progress, note, extra = {}) => invoke(db, 'progressPack', { ...args, progress, note, ...extra });
+  assert.equal(invoke(db, 'progressPack', { ...args, progress: 5 }).noteHint, undefined);
+  assert.equal(update(10, '已定位原因。正在检查旧存档。').noteHint, undefined);
+  const current = update(15, '📦'.repeat(32));
+  assert.equal(current.noteHint, undefined);
+  const note = '已定位原因。' + '详细检查记录'.repeat(20);
+  const result = update(20, note, { nextPhase: 'development', expectedUpdatedAt: current.updatedAt });
+  assert.match(result.noteHint, /无需重发.*32 字/);
+  assert.equal(result.requiresStart, false);
+  assert.equal(result.phase, 'development');
+  const events = invoke(db, 'snapshot', { projectId, packId: w.id, view: 'events' }).items;
+  assert.equal(events.filter((e) => e.text.endsWith(note)).length, 1);
+  assert.ok(!events.some((e) => e.text.includes('无需重发')));
+  const output = invoke(db, 'submitPack', { ...args, output: note });
+  assert.equal(output.noteHint, undefined);
+  const review = invoke(db, 'updateMember', {
+    memberId: n.id, actorId: n.id, packId: w.id, activity: 'review', expectedRevision: output.revision,
+    note: '已启动。已登录。正在检查。',
+  });
+  assert.match(review.noteHint, /1–2 句/);
+  assert.equal(review.activity.note, '已启动。已登录。正在检查。');
+});
+
+test('分阶段任务保留原任务的进度与验收关系，只有重活阶段按整机名额重新申请', (t) => {
+  const { db, p, projectId, a, m, n, assign, status, start, submit } = team(t);
+  const old = assign(m, '修复存档', { workload: 'heavy', reviewerId: n.id });
+  const args = { packId: old.id, actorId: m.id };
+  const plan = { packId: old.id, actorId: a.leadId, phases: ['analysis', 'development', 'build', 'verify', 'report'] };
+  assert.throws(() => invoke(db, 'updatePack', { ...plan, phases: ['analysis'] }), /保留/);
+  assert.throws(() => invoke(db, 'updatePack', { ...plan, actorId: m.id }), /负责人/);
+  assert.throws(() => invoke(db, 'updatePack', { ...plan, phases: ['analysis', 'analysis'] }), /重复/);
+  const next = invoke(db, 'updatePack', plan);
+  assert.equal(next.workload, 'normal');
+  assert.equal(status(p.leadId).dispatch[0].phase, 'analysis');
+  const busy = assign(n, '其他构建', { workload: 'heavy' });
+  start(busy);
+  let state = invoke(db, 'startPack', args);
+  const change = (nextPhase, progress, extra = {}) => invoke(db, 'progressPack', {
+    ...args, progress, nextPhase, expectedUpdatedAt: state.updatedAt, ...extra,
+  });
+  assert.throws(() => change('build', 20), /紧邻/);
+  assert.throws(() => change('development', 20, { actorId: p.leadId }), /仅执行人/);
+  assert.throws(() => change('development', 20, { expectedUpdatedAt: old.updatedAt }), /已变更/);
+  assert.throws(() => submit(old), /未完成的阶段/);
+  state = change('development', 22);
+  assert.equal(state.requiresStart, false);
+  assert.equal(status(m.id).working.items[0].nextPhase, 'build');
+  assert.equal(status(m.id).capacity.heavy.active, 1);
+  state = change('build', 60);
+  assert.equal(state.requiresStart, true);
+  assert.equal(state.status, 'todo');
+  assert.equal(status(m.id).held.items[0].resumePhase, true);
+  assert.equal(status(m.id).capacity.active, 1);
+  assert.throws(() => invoke(db, 'startPack', args), /高负载/);
+  const log = invoke(db, 'heavyLog', { projectId });
+  assert.equal(log.items[0].phase, 'build');
+  assert.equal(invoke(db, 'snapshot', { projectId, packId: old.id }).progress, 60);
+  submit(busy);
+  assert.equal(status(p.leadId).dispatch[0].resumePhase, true);
+  assert.throws(() => invoke(db, 'updatePack', { ...plan, workload: 'normal' }), /重置/);
+  state = invoke(db, 'startPack', { ...args, expectedUpdatedAt: state.updatedAt });
+  assert.equal(state.progress, 60);
+  state = change('verify', 80);
+  assert.equal(state.status, 'working');
+  assert.equal(status(m.id).capacity.heavy.active, 1);
+  state = change('report', 95);
+  assert.equal(state.status, 'working');
+  assert.equal(status(m.id).capacity.heavy.active, 0);
+  const delivered = invoke(db, 'submitPack', { ...args, output: '存档读写已验证' });
+  assert.equal(delivered.revision, 1);
+  assert.equal(delivered.reviewerId, n.id);
+  const returned = invoke(db, 'reviewPack', { packId: old.id, actorId: n.id, accept: false, feedback: '缺少旧版样本' });
+  assert.equal(returned.handoff.memberId, m.id);
+  assert.equal(returned.phase, 'analysis');
+  assert.equal(returned.workload, 'normal');
+  assert.equal(status(p.leadId).progress.total, 2);
+});
+
+test('分阶段基准测试与只读分析并行，禁止开发、构建抢跑，解除后按原任务恢复', (t) => {
+  const { db, p, a, b, m, n, x, status, diff, assign, start, submit } = team(t);
+  const measure = assign(x, '实测', { actorId: b.leadId, phases: ['benchmark', 'report'] });
+  const dev = assign(m, '开发', { actorId: a.leadId, phases: ['analysis', 'development', 'check'] });
+  const normal = assign(n, '常规工作');
+  const batch = status(p.leadId).dispatch;
+  assert.deepEqual(batch.map((row) => row.phase), ['benchmark', 'analysis']);
+  start(normal);
+  assert.throws(() => start(measure), /性能基准/);
+  submit(normal);
+  const running = start(measure);
+  const other = assign(n, '构建', { workload: 'heavy' });
+  assert.throws(() => start(other), /性能基准/);
+  assert.equal(status(a.leadId).capacity.heavy.benchmarkActive, true);
+  const analyzing = start(dev);
+  const queued = invoke(db, 'progressPack', {
+    packId: dev.id, actorId: m.id, progress: 30, expectedUpdatedAt: analyzing.updatedAt, nextPhase: 'development',
+  });
+  assert.equal(queued.requiresStart, true);
+  assert.throws(() => start(dev), /性能基准/);
+  const waiting = status(m.id);
+  assert.equal(waiting.held.items[0].phase, 'development');
+  assert.equal(waiting.dispatch.length, 0);
+  invoke(db, 'progressPack', { packId: measure.id, actorId: x.id, progress: 88, nextPhase: 'report', expectedUpdatedAt: running.updatedAt });
+  assert.match(diff(waiting.cursor, m.id).refresh, /dispatch/);
+  assert.equal(status(m.id).dispatch[0].phase, 'development');
+  assert.equal(start(dev).progress, 30);
+});
+
+test('分阶段任务不绕过依赖；主动暂停、受阻恢复都保留阶段', (t) => {
+  const { db, p, a, n, m, assign, status, start, submit, write } = team(t);
+  const base = assign(n, '前置');
+  const w = assign(m, '研发', { actorId: p.leadId, dependsOn: [base.id], phases: ['analysis', 'development', 'check'] });
+  assert.throws(() => start(w), /前置任务/);
+  start(base);
+  submit(base);
+  write('reviewPack', { packId: base.id, actorId: a.leadId, accept: true });
+  const active = start(w);
+  const args = { packId: w.id, actorId: m.id };
+  assert.throws(() => invoke(db, 'progressPack', { ...args, progress: 20, nextPhase: 'development' }), /expectedUpdatedAt/);
+  const checkpoint = invoke(db, 'progressPack', {
+    ...args, progress: 20, nextPhase: 'development', pauseAfterPhase: true, expectedUpdatedAt: active.updatedAt,
+  });
+  assert.equal(checkpoint.requiresStart, true);
+  assert.equal(status(p.leadId).capacity.active, 0);
+  start(w);
+  invoke(db, 'blockPack', { ...args, reason: '等待接口' });
+  assert.equal(start(w).phase, 'development');
+});
+
+test('研发建组提示区分待确认、缺岗和会话缺口，跨页统计且只在项目范围返回', (t) => {
+  const { db, p, projectId, a, m, status, diff, join } = team(t);
+  const actorId = p.leadId;
+  const before = status(actorId);
+  assert.equal(before.engineering.source, 'inferred');
+  assert.equal(before.engineering.quality.state, 'missing');
+  assert.equal(before.engineering.architecture.state, 'missing');
+  assert.equal(status(a.leadId).engineering, undefined);
+  assert.equal(status(m.id).engineering, undefined);
+  const plan = () => status(actorId, { limit: 1 }).engineering;
+  const qa = invoke(db, 'createDepartment', { projectId, actorId, name: '测试部' });
+  assert.equal(plan().quality.state, 'confirm');
+  assert.equal(plan().quality.departmentId, qa.id);
+  const tag = { departmentId: qa.id, discipline: 'quality' };
+  assert.throws(() => invoke(db, 'updateDepartment', tag), /actorId/);
+  assert.throws(() => invoke(db, 'updateDepartment', { ...tag, actorId: m.id }), /负责人/);
+  invoke(db, 'updateDepartment', { ...tag, actorId });
+  assert.equal(plan().quality.state, 'noWorkers');
+  join(qa.id, '验收员');
+  assert.deepEqual(plan().quality, { state: 'unbound', departmentId: qa.id, workers: 1, unbound: 1 });
+  invoke(db, 'updateMember', { memberId: qa.leadId, actorId, sessionId: 'qa-lead', expectedSessionId: '' });
+  const arch = invoke(db, 'createDepartment', {
+    actorId, projectId, name: '工程评审', discipline: 'architecture', sessionId: 'arch-lead',
+  });
+  join(arch.id, '审查员');
+  assert.equal(plan().quality.state, 'staffed');
+  assert.equal(plan().architecture.state, 'staffed');
+  assert.equal(plan().architecture.departmentId, arch.id);
+  const changed = diff(before.cursor, actorId);
+  assert.match(changed.refresh, /status/);
+  assert.equal(diff(changed.cursor, actorId).refresh, undefined);
+  invoke(db, 'updateProject', { projectId, actorId, hasDevelopment: false });
+  assert.equal(plan(), undefined);
+  invoke(db, 'updateProject', { projectId, actorId, hasDevelopment: true });
+  assert.equal(plan().source, 'declared');
+});
+
+test('研发项目可在建组前识别，非研发项目不因测试部门名称而触发', (t) => {
+  const { db } = team(t);
+  const project = invoke(db, 'createProject', { name: '混合交付', hasDevelopment: true });
+  assert.equal(invoke(db, 'status', { projectId: project.id }).engineering.quality.state, 'missing');
+  const art = invoke(db, 'createProject', { name: '美术' });
+  const projectId = art.id;
+  const d = invoke(db, 'createDepartment', { projectId, name: '测试组' });
+  assert.equal(invoke(db, 'status', { projectId }).engineering, undefined);
+  invoke(db, 'createMember', { departmentId: d.id, name: '甲', role: '前端开发工程师' });
+  assert.equal(invoke(db, 'status', { projectId }).engineering.source, 'inferred');
+  invoke(db, 'updateDepartment', { departmentId: d.id, actorId: art.leadId, discipline: 'other' });
+  assert.equal(invoke(db, 'status', { projectId }).engineering, undefined);
+});
+
+test('质量组跨部门验收同一研发任务，退回原工程师复验后向质量主管汇报', (t) => {
+  const { db, p, projectId, b, x, status } = team(t);
+  const qa = invoke(db, 'createDepartment', {
+    projectId, actorId: p.leadId, name: '质量组', discipline: 'quality', sessionId: 'qa-lead',
+  });
+  const reviewer = invoke(db, 'createMember', {
+    departmentId: qa.id, actorId: qa.leadId, name: '甲验', role: '功能验收', sessionId: 'qa-worker',
+  });
+  const w = invoke(db, 'createPack', {
+    projectId, actorId: b.leadId, assigneeId: x.id, reviewerId: reviewer.id, title: '导出与恢复',
+  });
+  const work = { packId: w.id, actorId: x.id };
+  const review = { packId: w.id, actorId: reviewer.id, expectedRevision: 1, accept: true };
+  invoke(db, 'startPack', work);
+  invoke(db, 'submitPack', { ...work, output: 'v1，正常数据导出自检通过' });
+  assert.equal(status(reviewer.id).review.items[0].forScope, true);
+  assert.equal(status(b.leadId).review.items[0].forScope, false);
+  assert.throws(() => invoke(db, 'reviewPack', { ...review, actorId: b.leadId }), /指定验收人/);
+  const redo = invoke(db, 'reviewPack', { ...review, accept: false, feedback: '空数据导出后无法恢复，请验证空表。' });
+  assert.equal(redo.handoff.memberId, x.id);
+  assert.equal(redo.handoff.sessionId, x.sessionId);
+  assert.equal(redo.handoff.packId, w.id);
+  invoke(db, 'startPack', work);
+  invoke(db, 'submitPack', { ...work, output: 'v2，空表恢复已复测' });
+  assert.throws(() => invoke(db, 'reviewPack', review), /版本已变化/);
+  assert.equal(invoke(db, 'reviewPack', { ...review, expectedRevision: 2 }).status, 'done');
+  const report = invoke(db, 'report', { actorId: reviewer.id, fromId: reviewer.id, text: 'v2 导出和恢复复验通过' });
+  assert.equal(report.toId, qa.leadId);
+  assert.equal(invoke(db, 'snapshot', { projectId, view: 'packs' }).total, 1);
+});
+
+test('架构组交付里程碑审查报告，验收报告不自动关闭研发任务', (t) => {
+  const { db, p, projectId, x, assign, status, start, submit } = team(t);
+  const arch = invoke(db, 'createDepartment', {
+    projectId, actorId: p.leadId, name: '工程评审', discipline: 'architecture', sessionId: 'arch-lead',
+  });
+  const auditor = invoke(db, 'createMember', {
+    departmentId: arch.id, actorId: arch.leadId, name: '阿林', role: '架构审查', sessionId: 'arch-worker',
+  });
+  const product = assign(x, '集成版本');
+  start(product);
+  submit(product);
+  const audit = invoke(db, 'createPack', {
+    projectId, actorId: arch.leadId, assigneeId: auditor.id, title: '集成版本的模块依赖与存储审查',
+  });
+  const work = { packId: audit.id, actorId: auditor.id };
+  invoke(db, 'startPack', work);
+  invoke(db, 'submitPack', { ...work, output: '版本一重复打包了同一资源，需研发修复后复测产物大小。' });
+  invoke(db, 'reviewPack', { packId: audit.id, actorId: arch.leadId, expectedRevision: 1, accept: true });
+  assert.equal(status(arch.leadId).progress.accepted, 1);
+  assert.equal(status(p.leadId).review.items[0].id, product.id);
+  assert.equal(invoke(db, 'snapshot', { projectId, packId: product.id }).status, 'review');
+});
+
 test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不改变标题或绑定', (t) => {
   const { db, p, projectId, b, m, write, status, assign } = team(t);
   const second = write('createMember', { departmentId: b.id, name: '甲', role: '设计师' });
@@ -56,7 +485,7 @@ test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不�
   assert.equal(view({ memberId: second.id })[0].suggestedThreadTitle, '甲 #2 · 界面 设计师｜星河');
 });
 
-test('部门人数独立于开工上限，调度按人去重、优先已绑定成员并错开重活', (t) => {
+test('部门人数独立于并发上限，调度按人去重、优先已绑定成员并错开重活', (t) => {
   const { p, a, b, m, n, x, write, assign, status, projectId } = team(t);
   const empty = write('createDepartment', { projectId, name: '测试部' });
   assert.throws(() => assign({ id: empty.leadId }, '主管亲自测试'), /一线成员/);
@@ -154,7 +583,7 @@ test('两级验收均退回原执行人，排队优先返工，受阻后保留�
   }
 });
 
-test('管理者不能认领任务、伪装岗位或绕过开工，旧任务仅在安全停手后移交', (t) => {
+test('管理者不能认领任务、伪装岗位或绕过启动检查，旧任务仅在安全停手后移交', (t) => {
   const { db, p, a, b, m, x, write, assign, status } = team(t);
   for (const actorId of [p.leadId, a.leadId]) {
     const packId = assign(m, '跨部门集成', { workload: 'heavy' }).id;
@@ -217,6 +646,43 @@ test('旧版主管交付被退回后只允许下派一线，保留历史版本�
   );
 });
 
+test('动态并行的派工、拒绝与恢复一致，手动人数只约束本项目', (t) => {
+  const { db, p, projectId, a, m, n, assign, status, diff, start } = team(t);
+  const actorId = p.leadId;
+  const change = (data) => invoke(db, 'updateProject', { projectId, actorId, ...data });
+  let available = 5;
+  db.capacity = () => ({
+    maxHeavy: 4,
+    workers: { active: 1, available, max: 1 + available, reason: '整机繁忙' },
+  });
+  assert.equal(status(actorId).capacity.max, 3);
+  assert.throws(() => change({ autoActive: true, maxActive: 3 }), /选择一项/);
+  assert.throws(() => invoke(db, 'updateProject', { projectId, autoActive: true }), /actorId/);
+  assert.throws(() => change({ actorId: m.id, autoActive: true }), /负责人/);
+  assert.equal(change({ autoActive: true }).autoActive, true);
+  assert.equal(status(actorId).capacity.max, 5);
+  const first = assign(m, '资源审查');
+  const second = assign(n, '复验');
+  start(first);
+  available = 0;
+  const held = status(a.leadId);
+  assert.equal(held.capacity.max, 1);
+  assert.equal(held.dispatch.length, 0);
+  assert.equal(held.held.items[0].reason, '整机繁忙');
+  assert.throws(() => start(second), /整机繁忙/);
+  assert.equal(db.call('getPack', { packId: first.id }).status, 'working');
+  available = 3;
+  const recovered = diff(held.cursor, a.leadId);
+  assert.deepEqual(recovered.events, []);
+  assert.match(recovered.refresh, /dispatch/);
+  assert.equal(diff(recovered.cursor, a.leadId).refresh, undefined);
+  assert.equal(status(a.leadId).dispatch[0].packId, second.id);
+  assert.equal(change({ maxActive: 1 }).autoActive, false);
+  assert.throws(() => start(second), /人同时工作/);
+  change({ autoActive: true });
+  assert.equal(start(second).status, 'working');
+});
+
 test('负载恢复无需写项目事件，下次 changes 提示调度一次，避免重复通知', (t) => {
   const { db, a, b, m, n, assign, status, diff } = team(t);
   let held = true;
@@ -237,7 +703,7 @@ test('负载恢复无需写项目事件，下次 changes 提示调度一次，�
   assert.equal(status(a.leadId).dispatch.length, 2);
 });
 
-test('决策快照按组织层级计算，分离直属汇报、并发、阻塞、验收与可开工包', (t) => {
+test('决策快照按组织层级计算，分离直属汇报、并发、阻塞、验收与可执行任务', (t) => {
   const { write, p, a, b, m, n, x, assign, status, start, submit } = team(t);
   const upstream = assign(x, '外部项目内部名称', { workload: 'heavy' });
   const asset = assign(m, '角色', { dependsOn: [upstream.id] });
