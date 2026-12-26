@@ -7,7 +7,7 @@ const { guide, topics } = require('./guide.cjs');
 // Pin the implementation to this release. The database itself stays lazy.
 const { Store } = require('../core/store.cjs');
 const instructions =
-  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
+  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。创建会话用 snapshot 的 team 视图中 suggestedThreadTitle，成员名在前，避免用任务当标题。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -47,7 +47,7 @@ function add(name, description, properties, required, readOnly = false, destruct
 add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
 add(
   'guide',
-  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、复用和绑定用 sessions，主管用 department，一线成员用 worker，验收与返工用 review，共享规范用 context。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
+  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、命名、复用和绑定用 sessions，主管用 department，一线成员用 worker，验收与返工用 review，共享规范用 context。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
   { topic: choice(...topics) },
   [],
   true,
@@ -100,7 +100,7 @@ add(
 );
 add(
   'snapshot',
-  '查询项目概览，用 view 指定团队、任务、汇报或活动记录。传 packId 默认返回该任务详情，传 memberId 筛选成员相关记录。每页默认 20 条。仅在需要全部原始记录时使用 view=all。',
+  '查询项目概览、团队、任务、汇报或活动记录。view=team 返回成员和姓名在前的侧栏建议标题 suggestedThreadTitle，绑定按 sessionId 核对。传 packId 默认返回该任务详情，memberId 筛选成员相关记录。每页默认 20 条。仅在需要全部原始记录时使用 view=all。',
   {
     projectId: id,
     view: choice('summary', 'team', 'packs', 'reports', 'events', 'all'),
@@ -254,6 +254,39 @@ function counts(items, key) {
   for (const row of items) result[row[key]] = (result[row[key]] || 0) + 1;
   return result;
 }
+// Generate display labels from the whole roster before filtering or paging.
+// A title never identifies a session and does not change with the current task.
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+function titlePart(value, max) {
+  const text = value.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  if (text.length <= max) return text;
+  const chars = Array.from(graphemes.segment(text), (part) => part.segment);
+  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
+}
+
+function teamView(raw, selected, args) {
+  const project = titlePart(raw.project.name, 22);
+  const departments = new Map(raw.departments.map((d) => [d.id, titlePart(d.name, 12)]));
+  const used = new Set();
+  const members = page(selected ? [selected] : raw.members, args);
+  const visible = new Set(members.items.map((m) => m.id));
+  const items = [];
+  for (const m of raw.members) {
+    const name = titlePart(m.name, 16);
+    const job =
+      m.kind === 'project'
+        ? '总负责人'
+        : m.kind === 'lead'
+          ? departments.get(m.departmentId) + '主管'
+          : titlePart(m.role, 16);
+    let label = name;
+    for (let n = 2; used.has(label); n++) label = name + ' #' + n;
+    used.add(label);
+    if (visible.has(m.id)) items.push({ ...m, suggestedThreadTitle: label + ' · ' + job + '｜' + project });
+  }
+  return { departments: raw.departments, members: { ...members, items } };
+}
+
 function snapshot(db, args) {
   const { projectId, memberId, packId, view = packId ? 'packs' : 'summary' } = args;
   if (view === 'all' && Object.keys(args).some((k) => !['projectId', 'view'].includes(k))) {
@@ -271,7 +304,7 @@ function snapshot(db, args) {
   const reports = raw.reports.filter((r) => !memberId || r.toId === memberId || r.fromId === memberId);
   switch (view) {
     case 'team':
-      return { departments: raw.departments, members: page(selected ? [selected] : raw.members, args) };
+      return teamView(raw, selected, args);
     case 'packs':
       if (packId) return packs[0];
       return page(

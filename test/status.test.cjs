@@ -36,6 +36,26 @@ function team(t) {
   return { db, write, p, projectId, a, b, m, n, x, join, assign, status, diff, start, submit };
 }
 
+test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不改变标题或绑定', (t) => {
+  const { db, p, projectId, b, m, write, status, assign } = team(t);
+  const second = write('createMember', { departmentId: b.id, name: '甲', role: '设计师' });
+  const view = (args = {}) => invoke(db, 'snapshot', { projectId, view: 'team', ...args }).members.items;
+  const all = view();
+  assert.equal(all[0].suggestedThreadTitle, '项目负责人 · 总负责人｜协作');
+  assert.equal(all.find((r) => r.id === m.id).suggestedThreadTitle, '甲 · 设计师｜协作');
+  const duplicate = all.find((r) => r.id === second.id);
+  assert.equal(duplicate.suggestedThreadTitle, '甲 #2 · 设计师｜协作');
+  assert.deepEqual(view({ offset: all.length - 1, limit: 1 }), [duplicate]);
+  assert.deepEqual(view({ memberId: second.id }), [duplicate]);
+  assign(m, '本周临时任务');
+  assert.deepEqual(view(), all);
+  assert.equal(view({ memberId: m.id })[0].sessionId, m.sessionId);
+  assert.ok(!JSON.stringify(status(p.leadId)).includes('suggestedThreadTitle'));
+  write('updateProject', { projectId, name: '星河' });
+  write('updateMember', { memberId: second.id, role: '界面\n设计师' });
+  assert.equal(view({ memberId: second.id })[0].suggestedThreadTitle, '甲 #2 · 界面 设计师｜星河');
+});
+
 test('部门人数独立于开工上限，调度按人去重、优先已绑定成员并错开重活', (t) => {
   const { p, a, b, m, n, x, write, assign, status, projectId } = team(t);
   const empty = write('createDepartment', { projectId, name: '测试部' });

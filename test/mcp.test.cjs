@@ -331,6 +331,10 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     assert.deepEqual(noEvents, { events: [], cursor: digest.cursor });
     assert.equal(team.members.total, 4);
     assert.equal(team.members.items.length, 2);
+    assert.deepEqual(
+      team.members.items.map((m) => m.suggestedThreadTitle),
+      ['乙 · 美术部主管｜中文 项目', '丙 · 角色设计师｜中文 项目'],
+    );
     const pack = await call('createPack', {
       projectId,
       title: '剑士全套动作',
