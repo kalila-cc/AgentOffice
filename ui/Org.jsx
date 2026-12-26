@@ -11,8 +11,6 @@ import {
   CaretRight,
   TreeStructure,
   Rows,
-  PaperPlaneTilt,
-  PencilSimple,
   ArrowUpRight,
   Moon,
   Sidebar,
@@ -29,12 +27,11 @@ import {
   Status,
   groupIcon,
   Progress,
-  Add,
   stateNames,
 } from './shared';
 
 function Overview() {
-  const { data, byId, nav, open, select, readOnly } = useDesk(),
+  const { data, byId, nav, viewTask } = useDesk(),
     { project, packs, members, reports } = data;
   const accepted = packs.filter((p) => p.status === 'done').length;
   const pct = packs.length ? Math.round((accepted * 100) / packs.length) : 0;
@@ -111,7 +108,7 @@ function Overview() {
           待处理 <span className="count">{items.length}</span>
         </PanelTitle>
         {items.slice(0, 3).map((p) => (
-          <button key={p.id} className="todo-line" onClick={() => open('view', p.id)}>
+          <button key={p.id} className="todo-line" onClick={() => viewTask(p.id)}>
             <Avatar m={byId[p.assigneeId]} size={32} />
             <span className="flex flex-col text-left gap-0.5 min-w-0">
               <span className="truncate">{p.title}</span>
@@ -151,12 +148,11 @@ function Overview() {
   );
 }
 function Profile({ m }) {
-  const { data, byId, open, select, mutate, readOnly } = useDesk();
+  const { data, byId, select } = useDesk();
   const d = data.departments.find((x) => x.id === m.departmentId);
   const parent = m.kind === 'project' ? null : byId[m.kind === 'lead' ? data.project.leadId : d.leadId];
   const assigned = data.packs.filter((p) => p.assigneeId === m.id);
   const pending = data.packs.filter((p) => p.status === 'review' && p.reviewerId === m.id);
-  const sleeping = m.status === 'sleeping';
   return (
     <>
       <div className="detailpart">
@@ -193,7 +189,6 @@ function Profile({ m }) {
             {m.sessionId ? (
               <>
                 <span title={m.sessionId} className="truncate">
-                  {data.managed.includes(m.id) ? '应用创建 · ' : ''}
                   {m.sessionId}
                 </span>
                 <CopyBtn text={m.sessionId} label="复制会话 ID" />
@@ -208,34 +203,6 @@ function Profile({ m }) {
             <CopyBtn text={m.id} label="复制成员 ID" />
           </dd>
         </dl>
-        {!readOnly && (
-          <div className="flex flex-wrap gap-2 mt-4">
-            <button className="btn sm" onClick={() => open('person', m.id)}>
-              <PencilSimple />
-              编辑
-            </button>
-            <button className="btn sm" onClick={() => open('report', m.id)}>
-              <PaperPlaneTilt />
-              汇报
-            </button>
-            {['idle', 'sleeping'].includes(m.status) && (
-              <button
-                className="btn sm"
-                title="只更改成员状态，不会启动或停止 Codex"
-                onClick={() =>
-                  mutate(
-                    'updateMember',
-                    { memberId: m.id, status: sleeping ? 'idle' : 'sleeping' },
-                    '成员状态已更新',
-                  )
-                }
-              >
-                <Moon />
-                {sleeping ? '设为空闲' : '休眠'}
-              </button>
-            )}
-          </div>
-        )}
       </div>
       {pending.length > 0 && (
         <div className="detailpart">
@@ -246,13 +213,7 @@ function Profile({ m }) {
         </div>
       )}
       <div className="detailpart">
-        <PanelTitle
-          action={
-            !readOnly && (
-              <IconButton icon={Plus} label="分配任务" onClick={() => open('pack', '', { assignee: m.id })} />
-            )
-          }
-        >
+        <PanelTitle>
           负责的任务 <span className="count">{assigned.length}</span>
         </PanelTitle>
         {assigned.length ? (
@@ -261,16 +222,6 @@ function Profile({ m }) {
           <p className="text-[13px] text-muted">还没有分配任务</p>
         )}
       </div>
-      {d && m.kind === 'lead' && !readOnly && (
-        <div className="detailpart flex gap-2">
-          <button className="btn sm" onClick={() => open('department', d.id)}>
-            编辑部门
-          </button>
-          <button className="btn sm" onClick={() => open('person', '', { departmentId: d.id })}>
-            添加成员
-          </button>
-        </div>
-      )}
     </>
   );
 }
@@ -312,7 +263,7 @@ function MemberLine({ m, onSelect, top = false }) {
   );
 }
 function Department({ dep, onSelect }) {
-  const { data, byId, open, readOnly, member } = useDesk(),
+  const { data, byId, member } = useDesk(),
     [collapsed, collapse] = useState(false);
   const members = data.members.filter((x) => x.departmentId === dep.id && x.kind === 'worker');
   const Icon = groupIcon(dep.name);
@@ -334,20 +285,6 @@ function Department({ dep, onSelect }) {
             <span className="count">{members.length + 1}</span>
             {collapsed ? <CaretRight size={12} /> : <CaretDown size={12} />}
           </button>
-          {!readOnly && (
-            <>
-              <IconButton
-                icon={PencilSimple}
-                label={'编辑' + dep.name}
-                onClick={() => open('department', dep.id)}
-              />
-              <IconButton
-                icon={Plus}
-                label={'为' + dep.name + '添加成员'}
-                onClick={() => open('person', '', { departmentId: dep.id })}
-              />
-            </>
-          )}
         </div>
         <MemberLine m={byId[dep.leadId]} onSelect={onSelect} />
       </div>
@@ -359,18 +296,12 @@ function Department({ dep, onSelect }) {
               <MemberLine m={m} onSelect={onSelect} />
             </div>
           ))}
-        {!collapsed && !members.length && !readOnly && (
-          <button className="textbtn mx-auto my-3" onClick={() => open('person', '', { departmentId: dep.id })}>
-            <Plus />
-            添加成员
-          </button>
-        )}
       </div>
     </section>
   );
 }
 function MapView({ deps, onSelect, lead }) {
-  const { open, readOnly, member } = useDesk();
+  const { member } = useDesk();
   const area = useRef(),
     tree = useRef(),
     drag = useRef();
@@ -428,8 +359,7 @@ function MapView({ deps, onSelect, lead }) {
               </>
             ) : (
               <div className="emptydept">
-                <p>{readOnly ? '项目中还没有部门' : '先创建部门并指定负责人，再添加成员。'}</p>
-                {!readOnly && <Add onClick={() => open('department')}>创建第一个部门</Add>}
+                <p>项目中还没有部门</p>
               </div>
             )}
           </div>

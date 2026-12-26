@@ -8,13 +8,12 @@ import {
   Bell,
   ArrowClockwise,
   Warning,
-  UsersThree,
   CaretUpDown,
 } from '@phosphor-icons/react';
 import '@fontsource-variable/geist';
 import '@fontsource/geist-mono/latin-400.css';
 import './style.css';
-import { Context, Logo, labels, IconButton, Add } from './shared';
+import { Context, Logo, labels, IconButton } from './shared';
 import ThemeSwitch from './ThemeSwitch';
 import Finder from './Finder';
 import Org from './Org';
@@ -24,10 +23,9 @@ const api = window.office.call;
 function App() {
   const [data, set] = useState(),
     [page, setPage] = useState('org'),
-    [modal, setModal] = useState(null),
+    [taskId, viewTask] = useState(''),
     [toast, setToast] = useState(null),
     [selected, select] = useState(''),
-    [contextId, setContextId] = useState(''),
     [theme, setTheme] = useState(() => (localStorage.getItem('office-theme') === 'light' ? 'light' : 'dark')),
     [finding, find] = useState(false),
     [cfg, setCfg] = useState({}),
@@ -46,7 +44,12 @@ function App() {
     try {
       const d = await api('load', { projectId: id });
       if (seq !== tick.current) return;
-      current.current = d.demo ? 'example' : d.project.id;
+      if (!d.demo && current.current !== d.project.id) {
+        viewTask('');
+        select('');
+        focus('');
+      }
+      current.current = d.demo ? (d.projects.length ? 'example' : '') : d.project.id;
       localStorage.setItem('office-project', current.current);
       set(d);
       setError('');
@@ -58,9 +61,8 @@ function App() {
   useEffect(() => {
     load();
     api('config').then(setCfg);
-    return window.office.subscribe((ev) => {
+    return window.office.subscribe(() => {
       load();
-      if (ev?.message) notify(ev.message, ev.error);
     });
   }, []);
   React.useLayoutEffect(() => {
@@ -70,14 +72,14 @@ function App() {
   }, [theme]);
   useEffect(() => {
     const onKey = (e) => {
-      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !modal) {
+      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !taskId) {
         e.preventDefault();
         find(true);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [modal]);
+  }, [taskId]);
   if (!data)
     return (
       <div className="grid h-dvh place-items-center">
@@ -104,7 +106,7 @@ function App() {
   const member = byId[selected];
   function nav(p, dept = '') {
     setPage(p);
-    setModal(null);
+    viewTask('');
     focus(dept);
     select('');
   }
@@ -112,42 +114,13 @@ function App() {
     nav('org');
     load(id);
   }
-  function open(type, id = '', defaults = {}) {
-    setModal({ type, id, ...defaults });
-  }
   function close() {
-    setModal(null);
-  }
-  async function write(op, args = {}, text = '已保存') {
-    const result = await api('write', { op, args, demo: demo && op !== 'createProject' });
-    if (op === 'createProject') {
-      go(result.id);
-    } else if (op === 'updateProject' && args.archived) {
-      nav('projects');
-      await load('');
-    } else await load();
-    if (text) notify(text);
-    return result;
-  }
-  async function mutate(...args) {
-    try {
-      return await write(...args);
-    } catch (e) {
-      notify(e.message, true);
-    }
+    viewTask('');
   }
   function copy(text, message = '已复制到剪贴板') {
     api('copy', { text })
       .then(() => notify(message))
       .catch((e) => notify(e.message, true));
-  }
-  function run(id) {
-    api('delegate', { packId: id })
-      .then((done) => {
-        if (done) notify(done.queued ? '任务已排队，准备好后 Codex 会自动执行一次' : '任务已交给 Codex');
-      })
-      .catch((e) => notify(e.message, true))
-      .finally(() => load());
   }
   function item(k, badge = 0) {
     const [label, I] = labels[k],
@@ -169,58 +142,20 @@ function App() {
   }
   const ctx = {
     data,
-    toast,
     byId,
     cfg,
     nav,
     go,
     member,
     select,
-    contextId,
-    setContextId,
-    modal,
-    open,
+    taskId,
+    viewTask,
     close,
     notify,
-    write,
-    mutate,
-    load,
-    run,
     copy,
     focusDept,
     focus,
     page,
-    readOnly: project.archived,
-  };
-  const headerAction = () => {
-    if (page === 'bridge' || page === 'settings') return null;
-    if (page === 'projects') return <Add onClick={() => open('project')}>新建项目</Add>;
-    if (project.archived)
-      return (
-        <button
-          className="btn"
-          onClick={() => mutate('updateProject', { projectId: project.id, archived: false }, '项目已恢复')}
-        >
-          恢复项目
-        </button>
-      );
-    if (page === 'org')
-      return (
-        <>
-          <Add plain onClick={() => open('department')}>
-            新建部门
-          </Add>
-          {departments.length > 0 && (
-            <button className="btn primary" onClick={() => open('person', '', { departmentId: focusDept })}>
-              <UsersThree size={18} weight="bold" />
-              添加成员
-            </button>
-          )}
-        </>
-      );
-    if (page === 'packs') return <Add onClick={() => open('pack')}>新建任务</Add>;
-    if (page === 'reports') return <Add onClick={() => open('report')}>提交汇报</Add>;
-    if (page === 'context') return <Add onClick={() => open('context')}>新建条目</Add>;
   };
   return (
     <Context.Provider value={ctx}>
@@ -236,15 +171,7 @@ function App() {
               <span className="truncate">{project.name}</span>
               <CaretUpDown size={14} />
             </button>
-            {demo && (
-              <button
-                className="sample"
-                title="示例数据单独保存。点击新建自己的项目"
-                onClick={() => open('project')}
-              >
-                示例项目
-              </button>
-            )}
+            {demo && <span className="sample">示例项目</span>}
             {project.archived && <span className="sample">已归档</span>}
             <div className="ml-auto flex items-center gap-1.5">
               <button className="findbtn" aria-label="全局搜索" onClick={() => find(true)}>
@@ -276,9 +203,9 @@ function App() {
             <div className="bottomnav">
               {item('bridge')}
               {item('settings')}
-              <div className="local" title={error || '项目数据保存在这台电脑上'}>
+              <div className="local" title={error || '仅展示本机项目，数据由 Codex 更新'}>
                 <i className={error ? 'off' : ''} />
-                {error ? '异常' : '本地'}
+                {error ? '异常' : '本地 · 只读'}
               </div>
             </div>
           </aside>
@@ -296,9 +223,6 @@ function App() {
                   全部部门
                 </button>
               )}
-              <div key={page} className="actions ml-auto">
-                {headerAction()}
-              </div>
             </div>
             {page === 'org' ? (
               <Org key={project.id + focusDept} />
@@ -315,9 +239,9 @@ function App() {
             )}
           </main>
           {finding && <Finder dismiss={() => find(false)} />}
-          {modal && (
+          {taskId && (
             <React.Suspense fallback={null}>
-              <Modal key={modal.type + modal.id} />
+              <Modal key={taskId} />
             </React.Suspense>
           )}
           <AnimatePresence>

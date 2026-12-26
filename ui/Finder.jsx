@@ -3,7 +3,7 @@ import { MagnifyingGlass, Package, Folder, ArrowBendDownLeft, X } from '@phospho
 import { useDesk, Avatar, IconButton, labels, groupIcon, stateNames } from './shared';
 
 export default function Finder({ dismiss }) {
-  const { data, byId, nav, go, select, open } = useDesk();
+  const { data, byId, nav, go, select, viewTask } = useDesk();
   const dialog = useRef(null);
   const [query, search] = useState(''),
     [index, highlight] = useState(0);
@@ -36,7 +36,7 @@ export default function Finder({ dismiss }) {
           name: p.title,
           Icon: Package,
           group: byId[p.assigneeId]?.name + ' · ' + stateNames[p.status],
-          run: () => open('view', p.id),
+          run: () => viewTask(p.id),
         })),
         ...data.projects.map((p) => ({
           name: p.name,

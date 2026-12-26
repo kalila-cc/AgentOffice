@@ -1,18 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import './context.css';
-import {
-  Archive,
-  ArrowCounterClockwise,
-  BookOpenText,
-  FileText,
-  MagnifyingGlass,
-  PencilSimple,
-  ClockClockwise,
-} from '@phosphor-icons/react';
+import { BookOpenText, FileText, MagnifyingGlass, ClockClockwise } from '@phosphor-icons/react';
 import { useDesk, Select, CopyBtn, time } from './shared';
 
 function Reader({ entry, scope }) {
-  const { data, byId, open, readOnly, mutate } = useDesk();
+  const { data, byId } = useDesk();
   const [version, pick] = useState(entry.version);
   const [prior, setPrior] = useState(null);
   const [error, setError] = useState('');
@@ -33,17 +25,6 @@ function Reader({ entry, scope }) {
       active = false;
     };
   }, [entry.id, entry.projectId, version, latest, data.demo]);
-  const archive = () =>
-    mutate(
-      'saveContext',
-      {
-        projectId: entry.projectId,
-        contextId: entry.id,
-        expectedVersion: entry.version,
-        archived: !entry.archived,
-      },
-      entry.archived ? '条目已恢复' : '条目已移到归档，可随时恢复',
-    );
   return (
     <article className="context-reader">
       <div className="context-tools">
@@ -87,28 +68,11 @@ function Reader({ entry, scope }) {
       ) : (
         <div className="empty">{error || '正在读取版本…'}</div>
       )}
-      {!readOnly && (
+      {!latest && (
         <div className="context-actions">
-          {latest && (
-            <button className="textbtn" onClick={archive}>
-              {entry.archived ? <ArrowCounterClockwise /> : <Archive />}
-              {entry.archived ? '恢复条目' : '归档'}
-            </button>
-          )}
-          {!latest && (
-            <button className="textbtn" onClick={() => pick(entry.version)}>
-              返回当前版本
-            </button>
-          )}
-          {document && !entry.archived && (
-            <button
-              className="btn ml-auto"
-              onClick={() => open('context', entry.id, { entry: { ...document, version: entry.version } })}
-            >
-              <PencilSimple />
-              {latest ? '编辑条目' : '用此版本编辑'}
-            </button>
-          )}
+          <button className="textbtn" onClick={() => pick(entry.version)}>
+            返回当前版本
+          </button>
         </div>
       )}
     </article>
@@ -116,18 +80,12 @@ function Reader({ entry, scope }) {
 }
 
 export default function SharedContext() {
-  const { data, contextId, setContextId, modal } = useDesk();
+  const { data } = useDesk();
+  const [contextId, setContextId] = useState('');
   const entries = data.context || [];
   const [query, search] = useState('');
   const [scope, filter] = useState('');
   const [archived, setArchived] = useState(false);
-  useEffect(() => {
-    if (modal?.type === 'context' && !modal.id) {
-      search('');
-      filter('');
-      setArchived(false);
-    }
-  }, [modal]);
   const name = (id) => data.departments.find((d) => d.id === id)?.name || '整个项目';
   const rows = entries.filter(
     (row) =>
@@ -199,11 +157,11 @@ export default function SharedContext() {
         ) : (
           <div className="context-empty">
             <BookOpenText weight="duotone" />
-            <h2>{entries.length ? '此处没有条目' : '让团队共用一份开发规范'}</h2>
+            <h2>{entries.length ? '此处没有条目' : '暂无共享上下文'}</h2>
             <p>
               {entries.length
                 ? '切换范围或清除搜索条件，查看其他条目。'
-                : '在这里记录开发规范、验收标准或项目决策。项目负责人可以通过 MCP 发布，成员下次查询时就能看到更新。'}
+                : '负责人通过 Codex 发布的开发规范、验收标准和项目决策会显示在这里。'}
             </p>
           </div>
         )}

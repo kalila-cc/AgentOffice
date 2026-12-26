@@ -14,12 +14,10 @@ import {
   Folder,
   Hourglass,
   Package,
-  Archive,
   PlugsConnected,
   SealCheck,
   MagnifyingGlass,
   Tray,
-  ArrowBendUpRight,
   CheckCircle,
   ClockClockwise,
   UsersThree,
@@ -32,7 +30,6 @@ import {
   Status,
   Progress,
   Empty,
-  Add,
   stateNames,
   reportLabels,
   Person,
@@ -53,7 +50,7 @@ function Search({ value, update, placeholder }) {
   );
 }
 function ProjectList() {
-  const { data, go, open } = useDesk(),
+  const { data, go } = useDesk(),
     [search, setSearch] = useState('');
   const [archived, setArchived] = useState(false);
   const projects = data.projects.filter(
@@ -94,13 +91,11 @@ function ProjectList() {
         ))}
         {!projects.length && (
           <Empty
-            title={search ? '未找到匹配的项目' : archived ? '暂无归档项目' : '创建你的第一个项目'}
+            title={search ? '未找到匹配的项目' : archived ? '暂无归档项目' : '暂无项目'}
             text={
-              archived || search ? '试试其他关键词或切换项目状态。' : '先给项目起个名字，再指定一名项目负责人。'
+              archived || search ? '试试其他关键词或切换项目状态。' : 'Codex 创建项目后，进度会自动显示在这里。'
             }
-          >
-            {!archived && !search && <Add onClick={() => open('project')}>新建项目</Add>}
-          </Empty>
+          />
         )}
       </div>
       {!archived && !search && (
@@ -110,9 +105,7 @@ function ProjectList() {
             <h3>
               浮岛物语<span className="sample ml-3">示例项目</span>
             </h3>
-            <p className="text-muted text-[13px] mt-1">
-              在这里练习分工、汇报和验收。操作不会影响你的项目，也不会启动 Codex。
-            </p>
+            <p className="text-muted text-[13px] mt-1">查看示例团队的分工、任务进度和验收记录。</p>
           </div>
           <ArrowRight size={18} />
         </button>
@@ -121,7 +114,7 @@ function ProjectList() {
   );
 }
 function Board({ items }) {
-  const { data, byId, open } = useDesk();
+  const { data, byId, viewTask } = useDesk();
   const columns = [
     ['todo', '待开始'],
     ['working', '处理中', 'blocked', 'rework'],
@@ -141,20 +134,17 @@ function Board({ items }) {
             </h3>
             {!packs.length && <p className="text-center my-7 text-muted text-[13px]">暂无任务</p>}
             {packs.map((p) => {
-              const queued = data.queued?.some((q) => q.packId === p.id);
               const wait = p.dependsOn.some((id) => data.packs.find((x) => x.id === id)?.status !== 'done');
               const assignee = byId[p.assigneeId];
               const dep = data.departments.find((x) => x.id === assignee?.departmentId);
               return (
-                <button key={p.id} className="task" onClick={() => open('view', p.id)}>
+                <button key={p.id} className="task" onClick={() => viewTask(p.id)}>
                   <div className="flex gap-2 items-center mb-3 text-muted text-xs">
                     <Package size={15} />
                     <span className="truncate">{dep?.name || '项目组'}</span>
                     {p.workload === 'heavy' && <span className="heavy">高负载</span>}
                     {extra.includes(p.status) ? (
                       <Status value={p.status} />
-                    ) : queued ? (
-                      <span className="sample">已排队</span>
                     ) : wait ? (
                       <span className="ml-auto" title="需要先验收其他任务">
                         等待其他任务
@@ -189,7 +179,7 @@ function Board({ items }) {
   );
 }
 function PackTable({ review }) {
-  const { data, byId, open } = useDesk(),
+  const { data, byId, viewTask } = useDesk(),
     [s, filter] = useState(review ? 'review' : 'all'),
     [query, search] = useState(''),
     [owner, choose] = useState(''),
@@ -277,11 +267,9 @@ function PackTable({ review }) {
           title={noTasks ? '还没有任务' : waitingForReview ? '暂时没有待验收的任务' : '没有符合条件的任务'}
           text={
             noTasks
-              ? data.project.archived
-                ? '项目已归档，恢复后可添加任务。'
-                : '点击「新建任务」，写清交付内容、执行人和验收标准。'
+              ? '负责人分配任务后，进度会显示在这里。'
               : waitingForReview
-                ? '成员提交成果后，在这里验收。有问题就退回原执行人修改。'
+                ? '成员提交成果后，可在这里查看交付说明和验收记录。'
                 : '试试其他关键词、任务状态或执行人。'
           }
         />
@@ -300,7 +288,7 @@ function PackTable({ review }) {
           {items.map((p) => {
             const waiting = p.dependsOn.some((id) => data.packs.find((x) => x.id === id)?.status !== 'done');
             return (
-              <button className="packrow" key={p.id} onClick={() => open('view', p.id)}>
+              <button className="packrow" key={p.id} onClick={() => viewTask(p.id)}>
                 <span className="flex gap-2 items-center min-w-0">
                   <Package className="text-muted shrink-0" size={18} />
                   {p.workload === 'heavy' && <b className="heavy">高负载</b>}
@@ -318,11 +306,7 @@ function PackTable({ review }) {
                 <Person id={p.assigneeId} />
                 <span className="truncate">{byId[p.reviewerId]?.name || '你'}</span>
                 <span>
-                  {data.queued?.some((q) => q.packId === p.id) ? (
-                    <span className="sample">已排队</span>
-                  ) : (
-                    <Status value={p.status} />
-                  )}
+                  <Status value={p.status} />
                 </span>
                 <span className="flex items-center gap-2">
                   <Progress value={p.progress} />
@@ -338,13 +322,11 @@ function PackTable({ review }) {
   );
 }
 function Reports() {
-  const { data, byId, mutate, readOnly, open } = useDesk(),
+  const { data, byId } = useDesk(),
     [to, choose] = useState('user'),
     [only, filter] = useState(false);
   const match = (r) => to === 'all' || (r.toId || 'user') === to;
   const list = data.reports.filter((r) => match(r) && (!only || !r.read));
-  const unread = (rows) => rows.filter((r) => !r.read).map((r) => r.id);
-  const mark = (rs) => mutate('readReports', { projectId: data.project.id, ids: unread(rs) }, '汇报已标为已读');
   const groups = Object.groupBy(list, (r) =>
     r.level === 'normal' ? r.fromId + '-' + r.createdAt.slice(0, 10) + '-' + r.toId : r.id,
   );
@@ -373,10 +355,6 @@ function Reports() {
             只看未读
           </label>
         </div>
-        <button className="btn" disabled={readOnly || !unread(list).length} onClick={() => mark(list)}>
-          <Check />
-          全部标为已读
-        </button>
       </div>
       <p className="mb-4 text-[13px] text-muted">
         普通汇报按天合并，发件人和收件人相同的放在一起。重要和紧急汇报单独列出。
@@ -416,11 +394,6 @@ function Reports() {
                     {rows.length > 1 ? ' · ' + rows.length + ' 条' : ''}
                   </span>
                   <span className="ml-auto subtle">{time(r.createdAt)}</span>
-                  {unread(rows).length > 0 && !readOnly && (
-                    <button className="textbtn" onClick={() => mark(rows)}>
-                      标为已读
-                    </button>
-                  )}
                 </div>
                 {rows.map((x) => (
                   <div className="report-text" key={x.id}>
@@ -428,22 +401,6 @@ function Reports() {
                     <p>{x.text}</p>
                   </div>
                 ))}
-                {r.toId && !readOnly && (
-                  <button
-                    onClick={() =>
-                      open('report', r.toId, {
-                        digest: rows
-                          .map((x) => x.text)
-                          .join('\n')
-                          .slice(0, 3500),
-                      })
-                    }
-                    className="textbtn mt-2"
-                  >
-                    <ArrowBendUpRight />
-                    整理后上报
-                  </button>
-                )}
               </article>
             );
           })}
@@ -452,7 +409,7 @@ function Reports() {
   );
 }
 function Log() {
-  const { data, open } = useDesk(),
+  const { data, viewTask } = useDesk(),
     [s, query] = useState(''),
     [cap, limit] = useState(100);
   const items = data.events.filter((e) => e.text.toLowerCase().includes(s.trim().toLowerCase()));
@@ -469,7 +426,7 @@ function Log() {
             <span className="trackdot" />
             <p className="break-words min-w-0 whitespace-pre-wrap">{e.text}</p>
             {e.packId && (
-              <button className="textbtn shrink-0 ml-auto" onClick={() => open('view', e.packId)}>
+              <button className="textbtn shrink-0 ml-auto" onClick={() => viewTask(e.packId)}>
                 查看
                 <ArrowUpRight />
               </button>
@@ -613,13 +570,12 @@ function ConnectionSetup() {
   const [link, setLink] = useState({ state: 'checking' });
   const { state, message } = link;
   const ready = state === 'registered';
-  const busy = state === 'checking' || state === 'saving';
-  const apply = state === 'missing' || state === 'needsCwd';
+  const busy = state === 'checking';
   const warning = state === 'blocked' || state === 'error';
-  async function check(save = false) {
-    setLink({ state: save ? 'saving' : 'checking' });
+  async function check() {
+    setLink({ state: 'checking' });
     try {
-      setLink(await window.office.call(save ? 'setup' : 'registration'));
+      setLink(await window.office.call('registration'));
     } catch {
       setLink({ state: 'error', message: '检查未完成，请稍后重试。' });
     }
@@ -648,7 +604,6 @@ function ConnectionSetup() {
             {
               {
                 checking: '正在检查…',
-                saving: '正在配置…',
                 registered: '已注册',
                 missing: '未注册',
                 needsCwd: '需要修复',
@@ -670,18 +625,20 @@ function ConnectionSetup() {
               复制{kind}提示词
             </button>
           )}
-          <button
-            type="button"
-            className={'btn' + (apply ? ' primary' : '')}
-            disabled={busy}
-            onClick={() => check(apply)}
-          >
-            {apply ? <PlugsConnected aria-hidden="true" /> : <ArrowClockwise aria-hidden="true" />}
-            {apply ? (state === 'missing' ? '一键接入' : '修复接入') : '重新检查'}
+          <button className="btn" type="button" disabled={busy} onClick={check}>
+            <ArrowClockwise aria-hidden="true" />
+            重新检查
           </button>
         </div>
       </div>
-      {message && <p className={warning ? 'note warn' : ''}>{message}</p>}
+      {state === 'missing' || state === 'needsCwd' ? (
+        <p>
+          {state === 'needsCwd' && '服务的启动目录需要修复。'}
+          复制接入提示词，发给本机的 Codex 会话。等会话完成配置后，点「重新检查」。
+        </p>
+      ) : (
+        message && <p className={warning ? 'note warn' : ''}>{message}</p>
+      )}
       {ready && (
         <p>
           {link.revision && (
@@ -702,46 +659,20 @@ function ConnectionSetup() {
     </div>
   );
 }
-function TeamSetup() {
-  const { data, copy } = useDesk();
-  if (data.project.archived) return null;
-  const scope = data.demo
-    ? '按我的目标查找项目，缺少时创建项目并将当前会话登记为负责人'
-    : '管理项目 ' + data.project.id;
-  const prompt =
-    '请使用 agentoffice ' +
-    scope +
-    '。读 project 和 sessions 指南，由项目负责人决定共享哪些规范，成员开工前按需查 context。按项目负责人、部门主管和一线成员三级分工。请直接为本项目现有及后续新增的主管和一线成员各创建一个独立的侧栏 Codex 会话，复用已有会话，绑定真实 ID 并核对，不用子代理。在本项目内请直接向这些会话发送必要的派工、恢复、验收和返工消息，无需逐人或逐批再次确认。保留在途工作和已有成果，按 dispatch 分批开工，遵守并发上限。验收不通过时，上级用 reviewPack 将原任务退回原执行人，写清问题和复验标准，不代修。';
+function TeamOverview() {
+  const { data } = useDesk();
+  if (data.demo) return null;
   const bound = data.members.filter((m) => m.sessionId).length;
   return (
     <div className="live-panel team-panel">
-      <div className="flex flex-wrap gap-3 items-center justify-between">
-        <h2>
-          <UsersThree />
-          独立会话协作
-          {!data.demo && (
-            <span className="status">
-              已绑定 {bound} / {data.members.length} 人
-            </span>
-          )}
-        </h2>
-        <button
-          type="button"
-          className="btn primary"
-          onClick={() => copy(prompt, '已复制组队指令，请发给项目负责人')}
-        >
-          <Copy weight="bold" aria-hidden="true" />
-          复制组队指令
-        </button>
-      </div>
-      <p>
-        把指令发给项目负责人，{data.demo ? '并说明项目目标。' : '即可为当前项目组队。'}
-        负责人会复用已有会话，直接为缺少会话的成员和后续新增成员创建独立会话并派工。发送后可能消耗额度。
-      </p>
-      <details>
-        <summary>预览组队指令</summary>
-        <div className="codeblock longtext mt-2">{prompt}</div>
-      </details>
+      <h2>
+        <UsersThree />
+        Codex 会话
+        <span className="status">
+          已绑定 {bound} / {data.members.length} 人
+        </span>
+      </h2>
+      <p>成员由 Codex 会话协调。关闭此窗口不会中断协作。</p>
     </div>
   );
 }
@@ -755,21 +686,10 @@ function Bridge() {
   return (
     <section className="settings-section">
       <ConnectionSetup />
-      <TeamSetup />
+      <TeamOverview />
       <LiveStatus />
       <h3>仅查询进度</h3>
       <CodeSnippet text={query} />
-      <h3>两种协作方式</h3>
-      <p>
-        <b>使用已有会话</b> 让当前 Codex 会话通过 agentoffice 查看分工、更新进度并提交成果。绑定会话 ID
-        后，应用不会接管这个窗口。
-      </p>
-      <p>
-        <b>让应用启动 Codex</b> 在自己的项目里打开任务，点「交给
-        Codex」，选择允许它修改的文件夹。每次确认只运行一次，可能消耗当前账号的额度。排队期间可以取消。
-      </p>
-      <h3>取消注册</h3>
-      <CodeSnippet text="codex.exe mcp remove agentoffice" />
     </section>
   );
 }
@@ -785,8 +705,8 @@ function LoadGauge({ label, value, detail }) {
     </div>
   );
 }
-function ResourceSettings() {
-  const { data, notify, load } = useDesk();
+function ResourceUsage() {
+  const { data, notify } = useDesk();
   const [limits, setLimits] = useState(data.limits);
   const { activeHeavy, available, cpuPct, cpuName, cores, threads, freeGB, totalGB, ceiling, reason, gpu, manual } =
     limits;
@@ -806,28 +726,7 @@ function ResourceSettings() {
     <div className="resources">
       <div className="flex gap-3 items-center justify-between flex-wrap">
         <h3>高负载任务上限 · {data.demo ? '示例项目' : '所有项目共用'}</h3>
-        <Select
-          className="select compact"
-          aria-label="高负载任务上限"
-          value={manual}
-          onChange={async (e) => {
-            try {
-              const v = await window.office.call('limits', { maxHeavy: +e.target.value, demo: data.demo });
-              setLimits(v);
-              notify('已更新高负载任务上限');
-              load();
-            } catch (e) {
-              notify(e.message, true);
-            }
-          }}
-        >
-          <option value={0}>自动调节</option>
-          {Array.from({ length: 16 }, (_, i) => (
-            <option key={i} value={i + 1}>
-              最多 {i + 1} 个
-            </option>
-          ))}
-        </Select>
+        <span className="subtle">{manual ? '手动上限 ' + manual : '自动调节'}</span>
       </div>
       <div className="resource-row">
         <span>
@@ -842,7 +741,7 @@ function ResourceSettings() {
       </div>
       <p>
         {reason && reason + '。'}已有高负载任务运行时，两次启动至少间隔 12
-        秒。电脑繁忙时会延后启动新任务，已有任务继续运行。手动设置只能降低上限。
+        秒。电脑繁忙时会延后启动新任务，已有任务继续运行。
       </p>
       <div className="gauges">
         <LoadGauge label="CPU 负载" value={cpuPct} detail={(cores ? cores + ' 核 · ' : '') + threads + ' 线程'} />
@@ -864,14 +763,14 @@ function ResourceSettings() {
       </div>
       <p>处理器 · {cpuName}</p>
       <p>
-        创建渲染、完整编译或批量转码任务时，请把「预计资源占用」设为「高负载」。
+        渲染、完整编译和批量转码等高负载任务共用以上名额。
         {!gpu ? '暂时无法读取显卡数据，应用会根据 CPU 和内存调节。' : ''}
       </p>
     </div>
   );
 }
-function Settings() {
-  const { data, open, cfg, mutate, go } = useDesk(),
+function ProjectInfo() {
+  const { data, cfg } = useDesk(),
     { project: p, demo } = data;
   return (
     <section className="settings-section">
@@ -880,11 +779,6 @@ function Settings() {
           <Folder />
           {p.name}
         </h2>
-        {!demo && !p.archived && (
-          <button onClick={() => open('project', p.id)} className="btn sm">
-            编辑项目
-          </button>
-        )}
       </div>
       <p>{p.description || '未填写项目说明'}</p>
       {!demo && (
@@ -893,34 +787,15 @@ function Settings() {
           <CodeSnippet text={p.id} />
         </>
       )}
-      <h3>任务执行与排队</h3>
+      <h3>协作状态</h3>
       <p>
-        本项目最多允许 {p.maxActive}{' '}
-        名成员同时工作。排队或等待验收时，应用不会调用模型。退出应用会取消排队中的任务授权。
+        当前 {data.members.filter((m) => m.status === 'working').length} 人工作中，项目并发上限 {p.maxActive}{' '}
+        人。此窗口只展示进度，项目由 Codex 通过 MCP 管理。
       </p>
-      <h3>推理强度</h3>
-      <p>
-        负责人默认使用高（High），一线成员默认使用极高（XHigh）。只整理信息时，可以在「成员详情」中改为中等（Medium）。这些设置仅对「交给
-        Codex」启动的任务生效。
-      </p>
-      <ResourceSettings />
+      <ResourceUsage key={p.id} />
       <h3>项目数据保存位置</h3>
       <CodeSnippet text={cfg.db} />
-      {demo ? (
-        <p>上面是你实际项目的数据库位置。示例数据单独保存，不会出现在 Codex 的查询结果中。</p>
-      ) : p.archived ? (
-        <button
-          className="btn"
-          onClick={() => mutate('updateProject', { projectId: p.id, archived: false }, '已恢复')}
-        >
-          恢复项目
-        </button>
-      ) : (
-        <button className="btn" onClick={() => open('archive', p.id)}>
-          <Archive />
-          归档项目
-        </button>
-      )}
+      {demo && <p>上方是实际项目的数据库位置。示例仅供预览，不会出现在 Codex 的查询结果中。</p>}
       <div className="mt-10 text-muted text-xs">AgentOffice · v{cfg.version}</div>
     </section>
   );
@@ -940,7 +815,7 @@ export default function Pages() {
         ) : page === 'bridge' ? (
           <Bridge />
         ) : page === 'settings' ? (
-          <Settings />
+          <ProjectInfo />
         ) : (
           <PackTable review={page === 'review'} />
         )}

@@ -1,7 +1,6 @@
 import { Portrait } from './Art';
 import React, { createContext, useContext } from 'react';
 import {
-  Plus,
   Copy,
   CheckCircle,
   Package,
@@ -16,7 +15,7 @@ import {
   TreeStructure,
   Tray,
   PlugsConnected,
-  GearSix,
+  Info,
   Palette,
   Code,
   Flask,
@@ -48,7 +47,7 @@ export const labels = {
   context: ['共享上下文', BookOpenText],
   log: ['活动记录', ClockClockwise],
   bridge: ['接入 Codex', PlugsConnected],
-  settings: ['项目设置', GearSix],
+  settings: ['项目信息', Info],
 };
 export const effortLabel = { medium: '中等', high: '高', xhigh: '极高' };
 export const reportLabels = { normal: '普通', important: '重要', urgent: '紧急' };
@@ -155,14 +154,6 @@ export function CopyBtn({ text, label = '复制' }) {
   let { copy } = useDesk();
   return <IconButton icon={Copy} label={label} onClick={() => copy(text)} />;
 }
-export function Add({ onClick, children, plain = false, disabled = false }) {
-  return (
-    <button className={plain ? 'btn' : 'btn primary'} disabled={disabled} onClick={onClick}>
-      <Plus size={16} weight="bold" />
-      {children}
-    </button>
-  );
-}
 export function Person({ id }) {
   const { byId } = useDesk(),
     m = byId[id];
@@ -184,9 +175,9 @@ export function PanelTitle({ children, action }) {
   );
 }
 export function BoxLink({ p }) {
-  const { open } = useDesk();
+  const { viewTask } = useDesk();
   return (
-    <button className="boxlink" onClick={() => open('view', p.id)}>
+    <button className="boxlink" onClick={() => viewTask(p.id)}>
       <div className="flex items-center gap-2">
         <Package size={16} className="shrink-0" />
         <span className="truncate">{p.title}</span>

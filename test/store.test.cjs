@@ -283,6 +283,38 @@ function diskFixture(t) {
   });
   return { ...state, file };
 }
+test('桌面只读连接不建库、迁移或写入，可持续读取其他进程的更新', (t) => {
+  const { db, call, projectId, file, c, pack } = diskFixture(t);
+  const missing = path.join(path.dirname(file), 'missing', 'empty.sqlite');
+  assert.throws(() => new Store(missing, { readOnly: true }));
+  assert.equal(fs.existsSync(path.dirname(missing)), false);
+  db.db.exec(
+    'DROP VIEW currentContext; DROP TABLE officeLimits; DROP INDEX heavy_work; ALTER TABLE packs DROP COLUMN workload',
+  );
+  const view = new Store(file, { readOnly: true, capacity: fixed });
+  try {
+    const snapshot = () => view.call('snapshot', { projectId, includeContext: true, includeLimits: true });
+    assert.deepEqual(snapshot().context, []);
+    assert.equal(snapshot().limits.activeHeavy, 0);
+    assert.equal(db.db.prepare("SELECT 1 FROM sqlite_master WHERE name='officeLimits'").get(), undefined);
+    assert.equal(db.db.prepare("SELECT 1 FROM sqlite_master WHERE name='currentContext'").get(), undefined);
+    assert.throws(() => view.call('updateMember', { memberId: c.id, name: '写入' }), /仅支持查看/);
+    assert.throws(() => view.call('setLimits', { maxHeavy: 2 }), /仅支持查看/);
+    assert.throws(() => view.db.exec("UPDATE members SET name='写入'"), /readonly/i);
+    const writer = new Store(file);
+    writer.close();
+    call('saveContext', { projectId, title: '开发约定', content: '原文' });
+    assert.equal(snapshot().context[0].content, '原文');
+    const task = pack(c.id, { workload: 'heavy' });
+    call('startPack', { packId: task.id });
+    assert.equal(snapshot().packs[0].status, 'working');
+    assert.equal(snapshot().limits.activeHeavy, 1);
+    assert.equal(snapshot().members.find((m) => m.id === c.id).name, c.name);
+  } finally {
+    view.close();
+  }
+});
+
 async function raceStarts(file, w1, w2) {
   const script = `
     const {Store,defaultDbPath}=require(process.argv[1]);

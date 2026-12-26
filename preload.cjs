@@ -1,5 +1,16 @@
 const { contextBridge, ipcRenderer } = require('electron');
+const allowed = new Set([
+  'load',
+  'context',
+  'previewStatus',
+  'registration',
+  'config',
+  'copy',
+  'theme',
+  'resources',
+]);
 const call = async (action, payload = {}) => {
+  if (!allowed.has(action)) throw new Error('桌面端仅支持查看');
   const result = await ipcRenderer.invoke('office', action, payload);
   if (!result.ok) throw new Error(result.error);
   return result.value;

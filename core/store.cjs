@@ -133,13 +133,18 @@ function decode(row) {
 const encode = (v) => (Array.isArray(v) ? JSON.stringify(v) : typeof v === 'boolean' ? Number(v) : v);
 
 class Store {
-  constructor(file = defaultDbPath(), { capacity } = {}) {
-    if (file !== ':memory:') mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  constructor(file = defaultDbPath(), { capacity, readOnly = false } = {}) {
+    if (!readOnly && file !== ':memory:') mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     this.capacity = capacity || defaultCapacity;
-    const db = (this.db = new DatabaseSync(file));
+    this.readOnly = readOnly;
+    const db = (this.db = new DatabaseSync(file, { readOnly }));
     this.statements = new Map();
     try {
       db.exec('PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;');
+      if (readOnly) {
+        db.exec('PRAGMA query_only=ON;');
+        return;
+      }
       // Switching a fresh DB to WAL while another process is opening it can bypass busy_timeout.
       for (let i = 0; ; ++i) {
         try {
@@ -226,6 +231,7 @@ class Store {
     check(this.db.isOpen, '数据库已关闭');
     check(typeof op === 'string' && args && typeof args === 'object' && !Array.isArray(args), '操作参数无效');
     const write = !reads.has(op);
+    check(!this.readOnly || !write, '桌面端仅支持查看');
     try {
       this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
       const actor = has(args, 'actorId') && args.actorId != null ? this.#get('members', args.actorId) : null;
@@ -236,10 +242,10 @@ class Store {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       if (error.code === 'ERR_SQLITE_ERROR') {
         if (error.message.includes('members.sessionId'))
-          throw new Error('此会话已绑定其他成员。请先在原成员的资料中清空会话 ID');
+          throw new Error('此会话已绑定其他成员。请由负责人先解除原成员的会话绑定');
         if (error.message.includes('departments.projectId')) throw new Error('项目中已存在同名部门');
         if (error.errcode === 5) throw new Error('数据库正在使用，请稍后重试');
-        throw new Error('数据保存失败，已撤销本次更改。' + error.message);
+        throw new Error((write ? '数据保存失败，已撤销本次更改。' : '数据读取失败。') + error.message);
       }
       throw error;
     }
@@ -275,6 +281,17 @@ class Store {
   }
   #limitRow() {
     // Derive active use from the work itself. A block or submission releases capacity atomically.
+    if (this.readOnly) {
+      // A viewer can open an older project before MCP upgrades its schema.
+      const limits = this.#sql("SELECT 1 FROM sqlite_master WHERE name='officeLimits'").get()
+        ? this.#sql('SELECT * FROM officeLimits WHERE id=1').get()
+        : undefined;
+      const hasWorkload = this.#sql("SELECT 1 FROM pragma_table_info('packs') WHERE name='workload'").get();
+      const activeHeavy = hasWorkload
+        ? this.#sql("SELECT count(*) n FROM packs WHERE workload='heavy' AND status='working'").get().n
+        : 0;
+      return { maxHeavy: limits?.maxHeavy ?? 0, lastHeavyAt: limits?.lastHeavyAt ?? 0, activeHeavy };
+    }
     return {
       ...this.#sql(
         "SELECT maxHeavy,lastHeavyAt, (SELECT count(*) FROM packs WHERE workload='heavy' AND status='working') AS activeHeavy FROM officeLimits WHERE id=1",
@@ -292,7 +309,7 @@ class Store {
     if (op === 'saveContext') return this.#saveContext(a, actor);
     if (op === 'getLimits') return this.#limits();
     if (op === 'setLimits') {
-      check(!actor, '只有本机用户可以在「项目设置」中调整高负载任务上限');
+      check(!actor, '高负载任务上限由本机用户配置，成员无权修改');
       const maxHeavy = num(a.maxHeavy, '高负载任务上限', 0, 16);
       const { activeHeavy } = this.#limitRow();
       check(!maxHeavy || maxHeavy >= activeHeavy, '高负载任务上限不能低于当前运行数量（' + activeHeavy + ' 个）');
@@ -324,6 +341,11 @@ class Store {
       };
       if (a.includeLimits === true) snapshot.limits = this.#limits();
       if (executionOnly || a.includeContext || a.contextIndex) {
+        // Older databases gain the view when the next writable MCP client connects.
+        if (this.readOnly && !this.#sql("SELECT 1 FROM sqlite_master WHERE name='currentContext'").get()) {
+          snapshot.context = [];
+          return snapshot;
+        }
         const entries = this.#all(
           'SELECT ' +
             (a.contextIndex ? contextFields : '*') +
@@ -339,7 +361,7 @@ class Store {
     if (op === 'createProject' || op === 'createDepartment') {
       const isRoot = op === 'createProject';
       const p = isRoot ? null : this.#project(a.projectId, actor);
-      check(!actor || actor.id === p?.leadId, '请在本机创建项目，由项目负责人创建部门');
+      check(!actor || actor.id === p?.leadId, '请通过 MCP 创建项目，由项目负责人创建部门');
       const obj = {
         id: randomUUID(),
         name: nameOf(a.name),
@@ -647,10 +669,7 @@ class Store {
     // An editable pack with a previous submission is a returned assignment,
     // including when its author is temporarily blocked during corrections.
     if (w.revision > 0 && w.assigneeId !== m.id) {
-      check(
-        !actor && m.id !== w.reviewerId,
-        '请将原任务退回原执行人修改，验收人不得接手。确需交接时由本机用户在桌面端另选执行人',
-      );
+      check(!actor && m.id !== w.reviewerId, '请将原任务退回原执行人修改，验收人不得接手');
     }
     check(this.#manages(actor, m), '仅负责人可分派本部门任务');
     if (create || has(a, 'reviewerId') || w.assigneeId !== m.id) {

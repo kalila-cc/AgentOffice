@@ -49,7 +49,9 @@ if (!process.argv.includes('--app-only')) {
 }
 for (const file of ['package.json', 'demo.cjs', 'main.cjs', 'preload.cjs', 'icon.png'])
   copy(path.join(root, file), path.join(app, file));
-for (const folder of ['core', 'bridge', 'runner']) {
+// The connection check locates Codex, but the viewer never runs tasks or queues.
+copy(path.join(root, 'runner/codex.cjs'), path.join(app, 'runner/codex.cjs'));
+for (const folder of ['core', 'bridge']) {
   for (const file of fs.readdirSync(path.join(root, folder)).filter((f) => /\.(cjs|schema\.json)$/.test(f)))
     copy(path.join(root, folder, file), path.join(app, folder, file));
 }
