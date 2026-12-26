@@ -1,6 +1,8 @@
 # AgentOffice · AI 协作指南
 
-供接入 `agentoffice` 的 Codex 会话使用。本文描述 0.1.0 的 20 个 MCP 工具。安装、迁移和排障见用户手册中的[接入 Codex](./README.md#接入-codex)和[故障排查](./README.md#故障排查)。
+供接入 `agentoffice` 的 Codex 会话使用。本文覆盖 21 个 MCP 工具。安装、迁移和排障见用户手册中的[接入 Codex](./README.md#接入-codex)和[故障排查](./README.md#故障排查)。
+
+`guide({})` 返回目录。首次协作按当前职责查一章，例如 `guide({"topic":"department"})`。只在需要时补查其他主题，避免每轮重复读取。`guide({"topic":"all"})` 返回本文全文。指南是操作说明，实际分工、权限和进度须按当前任务核实。
 
 ## 接入与验证
 
@@ -12,7 +14,7 @@
 ## 确认执行方式
 
 - **应用启动的单项任务**。如果启动指令要求只执行指定任务并返回结构化结果，直接跳到[托管交付](#托管交付)。桌面应用负责记录开始状态和执行结果。
-- **外部 Codex 会话**。按以下流程使用 MCP。用户只要求查看时，限用 `list`、`status`、`changes`、`snapshot`、`inbox`。不要改状态、标已读、创建项目或启动作业。
+- **外部 Codex 会话**。按以下流程使用 MCP。用户只要求查看时，限用 `guide`、`list`、`status`、`changes`、`snapshot`、`inbox`。不要改状态、标已读、创建项目或启动作业。
 
 外部会话可在桌面应用关闭时直接读写项目。登记成员或指派任务不会自动创建、唤醒或接管其他会话。已绑定外部会话的成员由原会话继续工作。桌面首次托管时，成员的会话 ID 应留空，由用户为单项任务授权工作目录。
 
@@ -62,18 +64,26 @@
 - 硬件瞬时负载和其他项目占用的名额不属于本项目事件。派工前可按需刷新 `status`，无需轮询。
 - `snapshot` 的 `team`、`packs`、`reports`、`events` 视图及 `inbox` 默认每页 20 条，用 `offset` 和 `limit` 分页。只有确需完整记录时才读 `view:"all"`，此时只传 `projectId` 和 `view`。
 
-## 建组与派工
+## 项目负责人
 
-以下示例按 **工具名 + JSON 参数** 表示。`P`、`A`、`D`、`B`、`C`、`W` 是占位符。用前面操作返回的完整 ID 替换，再把相关编号交给对应会话。示例分属不同角色，分别由对应会话执行。
+先用 `list({})` 查重。已有项目用 `snapshot({projectId, view:"team"})` 核对自己和各部门主管的身份，再用 `status({projectId, memberId})` 查看全局进度、待验收项和部门汇报。保存 `cursor`，下次按原范围调用 `changes`。角色绑定和写入规则见 `guide({"topic":"workflow"})`。
 
-**项目负责人 A** 在用户要求建组、且查重确认需要新建时调用。项目返回 `id=P`、`leadId=A`，部门返回 `id=D`、`leadId=B`。两次创建都会建立负责人，无需再注册同名主管。
+用户授权建组且确需新建时，先明确交付目标，再按职责设部门。下面的示例用 `P` 和 `A` 代表 `createProject` 返回的项目 `id` 和负责人 `leadId`，调用时替换为真实 ID。两次创建都会建立负责人，无需再注册同名主管。
 
 ```text
 createProject {"name":"角色动作样片","leadName":"项目负责人","maxActive":4}
 createDepartment {"projectId":"P","actorId":"A","name":"美术部","leadName":"美术主管"}
 ```
 
-**部门主管 B** 创建员工，读取返回的 `id=C`。随后创建任务，读取 `id=W`。同一工种可有多名员工，优先复用具备相应能力的空闲成员。
+记录 `createDepartment` 返回的部门 `id` 和主管 `leadId`，将相关 ID、交付标准和依赖交给对应会话。登记成员不会自动启动会话。用 `updateProject` 调整 `maxActive` 和归档状态，必要时用 `updateDepartment` 调整分工。归档项目停止派工。
+
+协调跨部门依赖，验收直属成员的成果。向用户汇总已验收成果、阻塞、下一步和需要决定的事项。无需转发日常进度。验收和汇报分别见 `guide({"topic":"review"})` 和 `guide({"topic":"reporting"})`。
+
+## 部门主管
+
+用自己的 `memberId` 调用 `status` 查询本部门，保存 `cursor`。先处理紧急汇报与待验收工作，再检查依赖、`roles`、`freeIds` 和剩余名额。优先复用具备相应能力的空闲成员。同一工种可以有多名员工，按完整交付物并行分工。
+
+下例中 `P` 为项目 ID，`D` 为部门 ID，`B` 为主管自己的成员 ID。新成员的 `id` 用于替换 `C`，创建任务后保留返回的任务 `id`。实际调用前请替换所有占位符并查重。
 
 ```text
 createMember {"departmentId":"D","actorId":"B","name":"青竹","role":"角色设计师","effort":"xhigh"}
@@ -82,12 +92,15 @@ createPack {"projectId":"P","actorId":"B","assigneeId":"C","title":"剑士全套
 
 - 按能独立验收的成果分配任务。让同一人负责连贯的制作步骤。并行工作应划清写入目录，避免多人覆盖同一文件。
 - 前置任务 ID 放入 `dependsOn`。默认由直属上级验收。项目负责人自己的任务默认交用户验收。执行人不能验收自己的成果。
-- 用 `updateProject` 调整项目并发上限 `maxActive` 和归档状态 `archived`，用 `updateDepartment`、`updateMember` 调整职责。调岗由项目负责人在成员没有正在执行的任务时办理。已归档项目停止派工。
+- 用 `updateMember` 调整成员资料。跨部门调岗由项目负责人在成员没有正在执行的任务时办理。
 - 用 `updatePack` 调整待开始、待修改或受阻的任务。信息整理建议 `medium`，主管默认 `high`，复杂一线工作可用 `xhigh`。这些设置用于桌面托管，外部会话遵循所在客户端的设置。
+- 高负载任务在开工前标记 `workload=heavy`。按 `guide({"topic":"review"})` 验收，退回时沿用原任务。合并需要协调的问题后用 `report` 向项目负责人汇报。等待依赖或名额时结束本轮，不轮询。
 
-## 开工、交付与返工
+## 一线成员
 
-**一线成员 C** 先核对任务全文、前置验收、工作目录和权限。下列调用分布在不同工作阶段，不能把示例中的进度或成果当作事实写入。
+用 `status({projectId, memberId})` 查看本人任务，保存 `cursor`。用 `snapshot` 核对执行人、验收标准、依赖和负载。另行确认当前会话的工作目录和授权范围。渲染、批量生成、转码或全量编译任务先查 `guide({"topic":"workload"})`。只有 `startPack` 成功后才能开工。失败时结束本轮，等待重新调度，不轮询。
+
+下例中 `P` 为项目 ID，`C` 为自己的成员 ID，`W` 为任务 ID。请使用实际 ID，按真实进度分阶段调用，不要照抄示例成果。
 
 ```text
 snapshot {"projectId":"P","packId":"W"}
@@ -96,12 +109,18 @@ progressPack {"packId":"W","actorId":"C","progress":60,"note":"待机与奔跑�
 submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/swordsman/，文件清单见 manifest.json。已逐组验证透明背景、锚点和导入结果。"}
 ```
 
-1. 开工前核对 `workload`。普通任务默认 `normal`。渲染、批量生成素材、全量编译和批量转码等任务应标为 `heavy`。漏标时先请负责人用 `updatePack` 补标。修改其他字段时省略 `workload` 会保留原值。
-2. 同一数据库中的所有项目共享高负载名额，只有桌面端可调整全局上限。一个成员同时只能执行一个任务。仅在 `startPack` 成功后执行实际作业。申请失败时阅读原因并结束本轮，等待重新调度，不循环重试或降低负载等级。若开工后才发现漏标，先停止作业，再标记受阻并请主管调整。
-3. `progressPack` 只在有实质变化时写入 0–99 的整数。遇阻时停止实际作业，用 `blockPack({packId, actorId, reason})` 写明受阻原因和恢复条件。解除后对原任务重新申请开工。
-4. 确认作业已结束后，用 `submitPack` 提交实际成果位置、自检证据和未验证项。提交后为 `review`，进度 99%。提交验收或标记为受阻都会释放执行名额。
+- 有实质变化时用 `progressPack` 写入 0–99 的整数。遇阻时停止实际作业，用 `blockPack({packId, actorId, reason})` 写明受阻原因和恢复条件。需要协调时只向直属主管汇报。
+- 确认作业已结束后，用 `submitPack` 提交成果位置、自检证据和未验证项。提交后为 `review`，进度 99%。等待验收时结束本轮。遇到退回或解除阻塞时，对原任务重新申请开工。
 
-**验收人 B** 先核对交付物和验收标准，再二选一。退回必须给出具体意见。
+## 高负载任务
+
+1. 普通任务默认 `workload=normal`。渲染、批量生成素材、全量编译和批量转码等任务在 `createPack` 时设为 `heavy`。漏标时先请负责人用 `updatePack` 补标。修改其他字段时省略 `workload` 会保留原值。推理强度与本机负载分别判断。
+2. 同一数据库中的所有项目共享高负载名额，只有桌面端可调整全局上限。一个成员同时只能执行一个任务。`status` 的 `capacity.heavy.available` 是查询时的余量。以 `startPack` 的实际结果为准，调用成功后才启动作业。申请失败时结束本轮，等待重新调度，不轮询或降低负载等级。
+3. 作业结束后用 `submitPack` 提交验收。遇阻或开工后才发现漏标，先停止实际作业，再用 `blockPack` 标记受阻，必要时请主管调整。两种操作都会释放名额。恢复时须重新申请开工。
+
+## 验收与返工
+
+先看 `status` 中的 `review`，用 `snapshot({projectId, packId})` 核对 `reviewerId`、交付物和验收标准。不能验收自己的成果。下例中 `B` 为验收人自己的成员 ID，`W` 为任务 ID。按实际验收结果二选一，退回时给出具体意见。
 
 ```text
 reviewPack {"packId":"W","actorId":"B","accept":false,"feedback":"攻击动作第 4 帧锚点偏移。请对齐待机基准并重做导入验证。"}

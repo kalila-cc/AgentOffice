@@ -3,8 +3,9 @@
 // Explicit whitelist shared by MCP and the command line client. No process
 // spawning, workspace selection, SQL or model execution is exposed as a tool.
 const { decisionView } = require('./status.cjs');
+const { guide, topics } = require('./guide.cjs');
 const instructions =
-  '用 list 查找项目。决策前调用 status，传入自己的 memberId 并保存 cursor。下次被唤醒时，以相同的查询范围调用 changes 读取新事件。用 snapshot 和 packId 查看单项任务。写操作带自己的 actorId。按可独立验收的成果分配任务，汇总后只向直属上级汇报。渲染、视频转码、大批量素材生成、全量编译等高负载任务先标记 workload=heavy。必须在 startPack 成功后再开工。失败就结束本轮，等待重新调度，不轮询。工具只能管理本机协作记录。';
+  '首次协作按职责用 guide 查阅指南，省略 topic 看目录。用 list 查项目。决策前用 status 传自己的 memberId 并保存 cursor，下次唤醒后按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等高负载任务先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。工具只管理本机协作记录，不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -42,6 +43,13 @@ function add(name, description, properties, required, readOnly = false, destruct
   });
 }
 add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
+add(
+  'guide',
+  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，部门主管用 department，一线成员用 worker。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
+  { topic: choice(...topics) },
+  [],
+  true,
+);
 const scope = { projectId: id, memberId: id, departmentId: id, limit: int(1, 100) };
 add(
   'status',
@@ -269,13 +277,24 @@ function invoke(db, name, params = {}) {
   for (const key of spec.required) {
     if (!Object.hasOwn(args, key) || args[key] === '') throw Error('缺少必填项 ' + key);
   }
+  if (name === 'guide') return guide(args.topic);
   if (name === 'status' || name === 'changes') return decisionView(db, args);
   if (name === 'snapshot') return snapshot(db, args);
   if (name === 'inbox') return page(db.call('inbox', { memberId: args.memberId }), args);
   return db.call(name, args);
 }
-function open() {
-  const { Store } = require('../core/store.cjs');
-  return new Store();
+// Guide requests and argument validation must work without a project database.
+function lazyStore() {
+  let db;
+  return {
+    call(op, args) {
+      if (!db) {
+        const { Store } = require('../core/store.cjs');
+        db = new Store();
+      }
+      return db.call(op, args);
+    },
+    close: () => db?.close(),
+  };
 }
-module.exports = { tools, open, invoke, instructions };
+module.exports = { tools, lazyStore, invoke, instructions };

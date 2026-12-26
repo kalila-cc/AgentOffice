@@ -58,9 +58,10 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     assert.equal(responses[2].result.protocolVersion, version === '2099-01-01' ? '2025-11-25' : version);
     assert.deepEqual(responses[3].result, {});
     const tools = responses[4].result.tools;
-    assert.equal(tools.length, 20);
-    assert.equal(new Set(tools.map((x) => x.name)).size, 20);
-    for (const tool of ['status', 'changes'])
+    assert.match(responses[2].result.instructions, /guide/);
+    assert.equal(tools.length, 21);
+    assert.equal(new Set(tools.map((x) => x.name)).size, tools.length);
+    for (const tool of ['guide', 'status', 'changes'])
       assert.equal(tools.find((t) => t.name === tool).annotations.readOnlyHint, true);
     assert.equal(
       tools.some((t) => t.name === 'setLimits'),
@@ -76,6 +77,95 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     assert.equal(responses[6].error.code, -32601);
     assert.equal(fs.existsSync(file), false);
   }
+});
+
+test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数据库', (t) => {
+  const { file, options } = fixture(t);
+  const cwd = path.dirname(file);
+  const guide = (args) => ({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'guide', arguments: args },
+  });
+  const doc = fs.readFileSync(path.resolve(__dirname, '../README.ai.md'), 'utf8');
+  const cli = spawnSync(process.execPath, [entry('cli'), 'guide'], { ...options, cwd, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const directory = JSON.parse(cli.stdout);
+  const topics = directory.topics.map((item) => item.topic);
+  assert.deepEqual(
+    directory.topics
+      .filter((item) => item.topic !== 'all')
+      .map((item) => item.title)
+      .sort(),
+    [...doc.matchAll(/^## (.+)$/gm)].map((m) => m[1]).sort(),
+  );
+  for (const topic of ['project', 'department', 'worker', 'reporting', 'workload', 'all'])
+    assert.ok(topics.includes(topic));
+
+  const requests = [
+    init('2025-11-25'),
+    ready,
+    { jsonrpc: '2.0', id: 0, method: 'tools/list' },
+    guide(),
+    guide({ topic: '../README.md' }),
+    guide({ path: file }),
+    guide({ topic: null }),
+    ...topics.map((topic) => guide({ topic })),
+  ];
+  const proc = spawnSync(process.execPath, [entry('mcp')], {
+    ...options,
+    cwd,
+    encoding: 'utf8',
+    input: requests.map((r) => JSON.stringify(r)).join('\n') + '\n',
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const [, discovery, index, traversal, extra, invalid, ...results] = proc.stdout
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).result);
+  const spec = discovery.tools.find((tool) => tool.name === 'guide');
+  assert.equal(spec.annotations.readOnlyHint, true);
+  assert.equal(spec.annotations.destructiveHint, false);
+  assert.deepEqual(spec.inputSchema.required, []);
+  assert.deepEqual(spec.inputSchema.properties.topic.enum, topics);
+  assert.deepEqual(index.structuredContent, directory);
+  assert.equal(index.structuredContent.content, undefined);
+  for (const failure of [traversal, extra, invalid]) assert.equal(failure.isError, true);
+  assert.equal(results.length, topics.length);
+  for (const [i, result] of results.entries()) {
+    const { topic, title, content } = result.structuredContent;
+    assert.equal(result.isError, false);
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    assert.deepEqual({ topic, title }, directory.topics[i]);
+    if (topic === 'all') assert.equal(content, doc);
+    else {
+      assert.ok(content.length > 0 && doc.includes(content));
+      assert.doesNotMatch(content, /^## /m);
+    }
+  }
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('成品版 guide 读取安装根目录的最新指南，缺失时只影响指南查询', (t) => {
+  const dir = fs.mkdtempSync(path.join(__dirname, 'guide test '));
+  const bridge = path.join(dir, 'resources', 'app', 'bridge');
+  const doc = path.join(dir, 'README.ai.md');
+  const script = path.join(bridge, 'guide.cjs');
+  fs.mkdirSync(bridge, { recursive: true });
+  t.after(() => {
+    for (const file of [script, doc]) fs.rmSync(file, { force: true });
+    for (const folder of [bridge, path.dirname(bridge), path.join(dir, 'resources'), dir]) fs.rmdirSync(folder);
+  });
+  fs.copyFileSync(entry('guide'), script);
+  const { guide } = require(script);
+  assert.throws(() => guide('project'), /无法读取 README\.ai\.md/);
+  fs.writeFileSync(doc, '# test\r\n\r\n## 项目负责人\r\n\r\n初稿\r\n\r\n## 部门主管\r\n其他内容');
+  assert.equal(guide('project').content, '初稿');
+  fs.writeFileSync(doc, '# test\n\n## 项目负责人\n\n更新后的内容\n\n### 小节\n说明\n');
+  assert.equal(guide('project').content, '更新后的内容\n\n### 小节\n说明');
+  assert.throws(() => guide('worker'), /缺少「一线成员」/);
+  assert.throws(() => guide('../README.md'), /未知主题/);
 });
 
 test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合并收件', { timeout: 20000 }, async (t) => {

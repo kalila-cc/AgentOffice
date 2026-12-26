@@ -115,7 +115,21 @@ node.exe --no-warnings $setup --apply
 
 > 用 status 查询当前进度。只汇报已验收成果、影响交付的问题、下一步和需要我决定的事项。附上相关任务 ID。
 
-希望每个会话遵循统一分工规则时，请在任务指令中明确让它读取 [README.ai.md](./README.ai.md)，并提供可访问的文件路径、项目 ID 及成员 ID。
+### 让 AI 按需查阅协作指南
+
+Codex 可以直接通过只读工具 `guide` 查阅 [README.ai.md](./README.ai.md)，无需提供文件路径、启动桌面程序或先建项目。比如可以对会话说「使用 AgentOffice，按项目负责人的指南组织团队，先向我确认分工。」
+
+| 调用示例 | 返回内容 |
+| --- | --- |
+| `guide({})` | 主题目录，方便选择要读的章节 |
+| `guide({"topic":"project"})` | 项目负责人如何建组、协调和汇总 |
+| `guide({"topic":"department"})` | 部门主管如何派工和验收 |
+| `guide({"topic":"worker"})` | 一线成员如何申请开工、记录进度和交付 |
+| `guide({"topic":"reporting"})` | 逐级汇报和紧急程度 |
+| `guide({"topic":"workload"})` | 高负载任务的名额和等待规则 |
+| `guide({"topic":"all"})` | 完整指南，仅在需要全文时使用 |
+
+查阅指南不会打开项目数据库或启动模型。了解实时进度仍需用 `status` 和 `changes`。更新后若会话只看得到旧工具，完全退出并重开 Codex，再调用 `guide({})`。安装目录未变时无需重新注册。
 
 ## 什么时候会真的开始工作
 

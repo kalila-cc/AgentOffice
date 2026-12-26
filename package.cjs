@@ -52,8 +52,7 @@ for (const folder of ['core', 'bridge', 'runner']) {
     copy(path.join(root, folder, file), path.join(app, folder, file));
 }
 fs.cpSync(path.join(root, 'dist'), path.join(app, 'dist'), { recursive: true });
-for (const doc of ['README.md', 'README.ai.md'])
-  if (fs.existsSync(path.join(root, doc))) copy(path.join(root, doc), path.join(out, doc));
+for (const doc of ['README.md', 'README.ai.md']) copy(path.join(root, doc), path.join(out, doc));
 for (const image of ['team.png', 'board.png']) {
   const source = path.join(root, 'docs', image);
   if (fs.existsSync(source)) copy(source, path.join(out, 'docs', image));

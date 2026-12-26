@@ -2,16 +2,16 @@
 'use strict';
 
 // Only newline-delimited JSON-RPC goes to stdout. The database is opened on
-// the first tool call, so capability discovery cannot change project state.
+// the first project operation. Discovery and guide requests need no database.
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
-const { tools, open, invoke, instructions } = require('./tools.cjs');
+const { tools, lazyStore, invoke, instructions } = require('./tools.cjs');
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const record = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const error = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
 function server() {
-  let db;
+  const db = lazyStore();
   let version;
   function receive(line) {
     let request;
@@ -49,7 +49,6 @@ function server() {
     if (method !== 'tools/call') return error(id, -32601, 'Method not found');
     if (!tools.some((t) => t.name === params.name)) return error(id, -32602, 'Unknown tool');
     try {
-      db ??= open();
       const data = invoke(db, params.name, params.arguments === undefined ? {} : params.arguments);
       const result = { content: [{ type: 'text', text: JSON.stringify(data) }], isError: false };
       if (record(data) && version >= '2025-06-18') result.structuredContent = data;
@@ -58,7 +57,7 @@ function server() {
       return success({ content: [{ type: 'text', text: cause.message || '操作失败' }], isError: true });
     }
   }
-  return { receive, close: () => db?.close() };
+  return { receive, close: () => db.close() };
 }
 
 async function stdio() {
