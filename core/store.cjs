@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { capacity: defaultCapacity } = require('./capacity.cjs');
 
 function defaultDbPath() {
   const root =
@@ -134,7 +135,7 @@ const encode = (v) => (Array.isArray(v) ? JSON.stringify(v) : typeof v === 'bool
 class Store {
   constructor(file = defaultDbPath(), { capacity } = {}) {
     if (file !== ':memory:') mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-    this.capacity = capacity || ((inputs) => require('./capacity.cjs').capacity(inputs));
+    this.capacity = capacity || defaultCapacity;
     const db = (this.db = new DatabaseSync(file));
     this.statements = new Map();
     try {

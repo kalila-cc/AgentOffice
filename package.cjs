@@ -6,6 +6,8 @@ const root = __dirname,
   bin = path.dirname(require('electron'));
 const out = path.resolve(process.env.AGENTOFFICE_OUTPUT || path.join(root, 'release'), 'AgentOffice');
 const app = path.join(out, 'resources', 'app');
+const live = require('./bridge/live.cjs');
+if (live.revision() !== live.published()) throw Error('MCP 文件有改动，请先运行 npm run mcp:publish 并测试。');
 if (process.platform !== 'win32') throw new Error('Please run on Windows');
 function copy(from, to) {
   fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -51,6 +53,10 @@ for (const folder of ['core', 'bridge', 'runner']) {
   for (const file of fs.readdirSync(path.join(root, folder)).filter((f) => /\.(cjs|schema\.json)$/.test(f)))
     copy(path.join(root, folder, file), path.join(app, folder, file));
 }
+// Publish the marker last, after all implementation files are in place.
+const installed = require(path.join(app, 'bridge/live.cjs'));
+if (installed.revision() !== live.published()) throw Error('MCP 文件复制不完整');
+live.writeMarker(path.join(app, 'bridge/release.sha256'), live.published());
 fs.cpSync(path.join(root, 'dist'), path.join(app, 'dist'), { recursive: true });
 for (const doc of ['README.md', 'README.ai.md']) copy(path.join(root, doc), path.join(out, doc));
 for (const image of ['team.png', 'board.png']) {

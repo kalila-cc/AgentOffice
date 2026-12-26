@@ -5,6 +5,7 @@
   "main": "main.cjs",
   "scripts": {
     "test": "node --no-warnings --test",
+    "mcp:publish": "node --no-warnings bridge/live.cjs --publish",
     "build": "vite build",
     "start": "electron .",
     "pack": "npm run build && node package.cjs",

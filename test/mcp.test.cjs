@@ -139,7 +139,8 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
   assert.equal(spec.annotations.destructiveHint, false);
   assert.deepEqual(spec.inputSchema.required, []);
   assert.deepEqual(spec.inputSchema.properties.topic.enum, topics);
-  assert.deepEqual(index.structuredContent, directory);
+  assert.deepEqual(index.structuredContent.topics, directory.topics);
+  assert.equal(index.structuredContent.runtime.revision, require('../bridge/live.cjs').revision());
   assert.equal(index.structuredContent.content, undefined);
   for (const failure of [traversal, extra, invalid]) assert.equal(failure.isError, true);
   assert.equal(results.length, topics.length);

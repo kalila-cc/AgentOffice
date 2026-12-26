@@ -93,7 +93,7 @@ async function verifySetupPrompt(app, p, projectId) {
       assert.ok(fs.existsSync(file));
       assert.ok(copied.includes("'" + file.replaceAll("'", "''") + "' --apply"));
     }
-    assert.match(copied, /当前会话原生调用.*agentoffice.*list.*只读.*重开/);
+    assert.match(copied, /当前会话原生调用.*agentoffice.*list.*只读.*guide.*runtime.revision.*勿中断工作/);
     assert.doesNotMatch(copied, /\n|mcp (add|remove)|config\.toml|createProject|undefined|浮岛物语/);
     assert.ok(await setup.evaluate((el) => el.scrollWidth <= el.clientWidth));
     await toggle.click();

@@ -6,14 +6,54 @@
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { tools, lazyStore, invoke, instructions } = require('./tools.cjs');
+const live = require('./live.cjs');
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const record = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const error = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
-function server(db = lazyStore()) {
+function server(fixedDb, notify) {
   const pending = new Map();
   let version;
+  let initialized = false,
+    closed = false,
+    problem = '';
+  let failedId,
+    retryAt = 0;
+  let current = fixedDb ? { ...require('./tools.cjs'), db: fixedDb } : live.load(live.published());
+  function refresh() {
+    // Only deferred starts can outlive a receive() call. Finish or cancel those
+    // with their original database, request ID, and validated arguments first.
+    if (closed || fixedDb || pending.size) return;
+    let next, id;
+    try {
+      id = live.published();
+      if (id === current.id) {
+        problem = '';
+        failedId = undefined;
+        return;
+      }
+      if (id === failedId && Date.now() < retryAt) return;
+      next = live.load(id, current);
+      if (live.published() !== id) throw Error('MCP 发布正在切换');
+    } catch (error) {
+      next?.db.close();
+      failedId = id;
+      retryAt = Date.now() + 2000;
+      const warning = 'MCP 更新未生效，继续使用当前版本。' + error.message;
+      if (problem !== warning) console.error(warning);
+      problem = warning;
+      return;
+    }
+    const previous = current;
+    current = next;
+    problem = '';
+    failedId = undefined;
+    previous.db.close();
+    if (initialized && JSON.stringify(previous.tools) !== JSON.stringify(next.tools)) {
+      notify?.({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    }
+  }
+  const unwatch = notify && !fixedDb ? live.watch(refresh) : null;
   function receive(line) {
     let request;
     try {
@@ -28,11 +68,14 @@ function server(db = lazyStore()) {
     // In particular, notifications must never trigger a write.
     if (!Object.hasOwn(request, 'id')) {
       if (method === 'notifications/cancelled') pending.get(params?.requestId)?.abort();
+      if (method === 'notifications/initialized' && version) initialized = true;
       return;
     }
     if (typeof id !== 'string' && !Number.isSafeInteger(id)) return error(null, -32600, 'Invalid request id');
     if (!record(params)) return error(id, -32602, 'Expected object parameters');
     if (pending.has(id)) return error(id, -32600, 'Request already pending');
+    if (method === 'tools/call' || method === 'tools/list' || method === 'initialize') refresh();
+    const { tools, instructions, invoke, db } = current;
     const success = (result) => ({ jsonrpc: '2.0', id, result });
     if (method === 'ping') return success({});
     if (method === 'initialize') {
@@ -41,7 +84,7 @@ function server(db = lazyStore()) {
       version = protocols.includes(params.protocolVersion) ? params.protocolVersion : protocols[0];
       return success({
         protocolVersion: version,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: 'agentoffice', version: '0.1.0' },
         instructions,
       });
@@ -55,6 +98,16 @@ function server(db = lazyStore()) {
     if (!tools.some((t) => t.name === params.name)) return error(id, -32602, 'Unknown tool');
     const args = params.arguments === undefined ? {} : params.arguments;
     function done(data) {
+      if (params.name === 'guide' && !args.topic && current.id) {
+        data = {
+          ...data,
+          runtime: {
+            revision: current.id,
+            toolCount: current.tools.length,
+            ...(problem ? { warning: problem } : {}),
+          },
+        };
+      }
       const result = { content: [{ type: 'text', text: JSON.stringify(data) }], isError: false };
       if (record(data) && version >= '2025-06-18') result.structuredContent = data;
       return success(result);
@@ -88,6 +141,7 @@ function server(db = lazyStore()) {
         if (!controller.signal.aborted) return fail(cause);
       } finally {
         pending.delete(id);
+        if (!pending.size) refresh();
       }
     }
     try {
@@ -98,16 +152,19 @@ function server(db = lazyStore()) {
     }
   }
   function close() {
+    if (closed) return;
+    closed = true;
+    unwatch?.();
     for (const controller of pending.values()) controller.abort();
-    db.close();
+    current.db.close();
   }
   return { receive, close };
 }
 
 async function stdio() {
-  const rpc = server();
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
   const send = (reply) => !reply || process.stdout.write(JSON.stringify(reply) + '\n');
+  const rpc = server(undefined, send);
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
   try {
     for await (const line of input) {
       if (!line.trim()) continue;

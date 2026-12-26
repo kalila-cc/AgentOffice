@@ -4,6 +4,8 @@
 // spawning, workspace selection, SQL or model execution is exposed as a tool.
 const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
+// Pin the implementation to this release. The database itself stays lazy.
+const { Store } = require('../core/store.cjs');
 const instructions =
   '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
@@ -327,10 +329,7 @@ function lazyStore() {
   let db;
   return {
     call(op, args) {
-      if (!db) {
-        const { Store } = require('../core/store.cjs');
-        db = new Store();
-      }
+      if (!db) db = new Store();
       return db.call(op, args);
     },
     close: () => db?.close(),

@@ -99,7 +99,15 @@ node.exe --no-warnings $setup --apply
 
 > 请直接调用当前会话的 agentoffice MCP 工具执行 list，只读验证连接。不要用命令行或脚本代替。
 
-原生调用返回 `[]` 表示连接正常，当前没有非示例项目。若当前会话仍找不到工具，保存手头工作，完全退出并重新打开 Codex，在原会话重试。
+原生调用返回 `[]` 表示连接正常，当前没有非示例项目。如果当前会话从未加载服务，先核对注册，等手头工作结束后重新连接 MCP。没有单独重连入口时，可完全退出并重新打开 Codex，在原会话重试。
+
+### 不打断工作地更新 MCP
+
+首次从旧版升级时，已经运行的旧服务需要重连一次才能获得热更新能力。可以让现有任务继续，等空闲后再重连。安装路径没变时无需重新注册。以后在原位置更新完整的 AgentOffice 文件，或在已接入的源码目录拉取完整版本。兼容的工具逻辑更新会随下一次调用生效，桌面端不必常开。
+
+- **确认版本**　「接入 Codex」显示已安装的 MCP 版本。点「重新检查」读取本机文件。在要核对的会话中调用 `guide({})`，将 `runtime.revision` 前 12 位与界面比较。缺少 `runtime` 通常表示仍连接旧服务。`runtime.warning` 说明更新失败原因。
+- **保证工作连续**　服务在正在等待的开工请求完成或取消后切换，不重复提交任务。遇到文件不齐、自检失败、删改原有必填参数等情况，现有连接保留旧实现。修复后可再次发布，无需停止其他会话。
+- **新增工具**　服务会发送 [MCP 工具清单变更通知](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#list-changed-notification)。客户端可能缓存工具清单。如果版本已一致却仍缺少新工具，先继续使用已有工具，等空闲时刷新或重连。热更新不负责重载 Codex 的注册配置、桌面界面或 MCP 启动程序。
 
 ## 让 Codex 建组
 
@@ -136,7 +144,7 @@ Codex 可以直接通过只读工具 `guide` 查阅 [README.ai.md](./README.ai.m
 | `guide({"topic":"workload"})` | 高负载任务的名额和等待规则 |
 | `guide({"topic":"all"})` | 完整指南，仅在需要全文时使用 |
 
-查阅指南不会打开项目数据库或启动模型。了解实时进度仍需用 `status` 和 `changes`。更新后若会话只看得到旧工具，完全退出并重开 Codex，再调用 `guide({})`。安装目录未变时无需重新注册。
+查阅指南不会打开项目数据库或启动模型。了解实时进度仍需用 `status` 和 `changes`。更新后若会话只看得到旧工具，请先[核对运行版本](#不打断工作地更新-mcp)。
 
 ## 共享上下文
 
@@ -244,11 +252,14 @@ Windows 默认数据目录为 `%APPDATA%\AgentOffice`。`office.sqlite` 保存�
 | 命令 | 用途 |
 | --- | --- |
 | `npm.cmd test` | 运行数据库、角色范围、MCP、队列和模拟执行器测试。 |
+| `npm.cmd run mcp:publish` | 在当前副本自检并生成 `bridge/release.sha256`，允许连接到该目录的服务加载兼容改动。仅写本地文件。 |
 | `npm.cmd run build` | 使用 Vite 构建桌面前端。修改界面后需重新构建。 |
 | `npm.cmd run test:desktop` | 构建后用 Playwright 检查桌面主流程，使用独立测试库和临时 Codex 配置。已安装 Codex CLI 时，可先设置 `$env:AGENTOFFICE_TEST_SETUP = '1'`，额外验证首次接入和旧配置修复。 |
 | `npm.cmd run pack` | 在 Windows 上生成 `release\AgentOffice`，发布时保留完整程序目录。 |
 
 `ui/` 包含 React 界面，`core/` 管理 SQLite 和负载判断，`bridge/` 提供 MCP 与 CLI，`runner/` 处理单次授权和托管执行。提交变更时请附复现步骤与测试结果。不要提交 `node_modules/`、`dist/`、`release/`、`work/`、本地数据库或登录配置。
+
+修改 `bridge/tools.cjs`、`bridge/status.cjs`、`bridge/guide.cjs`、`core/store.cjs` 或 `core/capacity.cjs` 后，在独立开发副本运行 `npm.cmd run mcp:publish` 和测试，将发布标记与代码一起提交。手动部署时最后替换发布标记。启动时会校验文件是否配套。这个标记只校验一致性，不能验证来源。只从可信渠道更新安装目录。新增本地依赖要加入 `bridge/live.cjs` 的文件列表并在模块顶层加载。变更启动程序或加载器需要重连。热更新只用于向后兼容的业务逻辑及数据库变更，涉及数据迁移时请另行验证旧版共存和备份方案。
 
 ## 许可证
 

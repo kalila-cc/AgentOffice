@@ -628,7 +628,7 @@ function ConnectionSetup() {
     check();
   }, []);
   const verify =
-    '请在当前会话原生调用 agentoffice 的 list，只读验证连接。若未加载，提醒我完全退出并重开 Codex 后重试。';
+    '请在当前会话原生调用 agentoffice 的 list，只读验证连接。若可用，再调用 guide({})，报告 runtime.revision 前 12 位和警告。若缺少工具或版本信息，请说明缺口，勿中断工作或重开 Codex。';
   const prompt = ready
     ? verify
     : cfg.setup &&
@@ -682,7 +682,16 @@ function ConnectionSetup() {
         </div>
       </div>
       {message && <p className={warning ? 'note warn' : ''}>{message}</p>}
-      {ready && <p>把验证提示词发到要使用的会话。若找不到工具，请完全退出并重开 Codex，再回到原会话验证。</p>}
+      {ready && (
+        <p>
+          {link.revision && (
+            <>
+              本机 MCP 版本 <code>{link.revision}</code>。
+            </>
+          )}
+          已连接的会话可自动加载兼容更新。用验证提示词核对运行版本。若仍缺少新工具，等手头工作结束后再重连。
+        </p>
+      )}
       <p>接入后，Codex 可读写所有非示例项目。成员 ID 不限制访问范围，请只使用可信的会话。</p>
       {!busy && state !== 'blocked' && prompt && (
         <details>

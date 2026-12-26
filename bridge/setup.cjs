@@ -24,7 +24,9 @@ function probe() {
     const supported = typeof db.isTransaction === 'boolean';
     db.close();
     if (!supported) throw new Error();
-    require('../core/store.cjs');
+    const live = require('./live.cjs');
+    if (live.published() !== live.revision())
+      return error('MCP 文件尚未更新完整，请检查安装目录中的 bridge 和 core。');
     // Capability discovery never opens the project database or calls a model.
     const service = require('./mcp.cjs').server();
     const request = (id, method, params) => service.receive(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
@@ -197,12 +199,15 @@ async function main(args) {
     return;
   }
   const result = probe() || (await checkClients(flags[0] === '--apply'));
-  if (args.includes('--json')) console.log(JSON.stringify(result));
+  const revision = result.state === 'registered' ? require('./live.cjs').published().slice(0, 12) : undefined;
+  if (args.includes('--json')) console.log(JSON.stringify({ ...result, revision }));
   else {
     console.log(result.message);
     if (result.state === 'registered')
       console.log(
-        '请在当前 Codex 会话原生调用 agentoffice 的 list 验证。若未加载，请完全退出并重开 Codex 后重试。',
+        '已安装 MCP 版本 ' +
+          revision +
+          '。在目标会话原生调用 list 验证连接，用 guide 的 runtime.revision 核对运行版本。旧连接可等工作结束后再重连。',
       );
     else if (['missing', 'needsCwd'].includes(result.state)) console.log('确认接入后，使用 --apply 执行。');
     if (result.state !== 'registered') process.exitCode = 1;
