@@ -2,10 +2,57 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const path = require('node:path');
-const { configure } = require('../bridge/setup.cjs');
+const { configure, checkClients } = require('../bridge/setup.cjs');
 
 const cwd = path.resolve(__dirname, '../bridge');
 const service = { command: process.execPath, args: ['--no-warnings', path.join(cwd, 'mcp.cjs')], cwd };
+
+test('从桌面启动时，独立 CLI 读不到配置可使用 Codex 自带的 CLI', async () => {
+  const primary = path.join(cwd, 'npm', 'codex.exe');
+  const bundled = path.join(cwd, 'app', 'resources', 'codex.exe');
+  for (const available of [false, true]) {
+    const calls = [];
+    const result = await checkClients(false, {
+      locate: () => {
+        if (available) return primary;
+        throw new Error('not on PATH');
+      },
+      desktop: async () => bundled,
+      run: async (file, apply) => {
+        calls.push([file, apply]);
+        return file === bundled ? { state: 'registered' } : null;
+      },
+    });
+    assert.equal(result.state, 'registered');
+    assert.deepEqual(calls, available ? [[primary, false], [bundled, false]] : [[bundled, false]]);
+  }
+});
+
+test('收到配置结果后不切换 CLI，不绕过冲突或重复写入', async () => {
+  for (const state of ['blocked', 'registered', 'missing', 'needsCwd', 'error']) {
+    const result = await checkClients(true, {
+      locate: () => process.execPath,
+      desktop: async () => assert.fail('不应尝试其他 CLI'),
+      run: async () => ({ state }),
+    });
+    assert.equal(result.state, state);
+  }
+});
+
+test('两个入口指向同一 CLI 时不重复尝试，读取失败不会被当成未注册', async () => {
+  let calls = 0;
+  const result = await checkClients(true, {
+    locate: () => process.execPath,
+    desktop: async () => process.execPath,
+    run: async () => {
+      calls++;
+      return null;
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.state, 'error');
+});
+
 function config(record) {
   return {
     layers: [

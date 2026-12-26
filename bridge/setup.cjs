@@ -2,7 +2,9 @@
 'use strict';
 
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const fs = require('node:fs');
 const { createInterface } = require('node:readline');
 const { locateCodex } = require('../runner/codex.cjs');
 
@@ -98,27 +100,66 @@ async function configure(rpc, apply = false) {
   }
 }
 
-// Only configuration RPCs over local stdio. Do not log raw config, stderr
-// or RPC errors, which may contain unrelated credentials.
-async function setup(apply = false) {
-  const issue = probe();
-  if (issue) return issue;
+// Explorer doesn't inherit the PATH additions made inside a Codex session.
+// Ask Windows for the installed app rather than guessing a versioned path.
+async function desktopCodex() {
+  const system = process.env.SystemRoot;
+  if (process.platform !== 'win32' || !system || !path.isAbsolute(system)) return;
+  const powershell = path.join(system, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const query =
+    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' +
+    '(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation';
+  try {
+    const { stdout } = await promisify(execFile)(
+      powershell,
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query],
+      { windowsHide: true, timeout: 2400, maxBuffer: 8192 },
+    );
+    const root = stdout.trim();
+    if (!path.isAbsolute(root) || /[\r\n]/.test(root)) return;
+    const file = path.join(root, 'app/resources/codex.exe');
+    if (fs.statSync(file).isFile()) return fs.realpathSync.native(file);
+  } catch {
+    // The Store package or its PowerShell module may be unavailable.
+  }
+}
+
+async function checkClients(apply, { locate = locateCodex, desktop = desktopCodex, run = runClient } = {}) {
+  // The Electron caller allows 12 seconds for the whole check.
+  const deadline = Date.now() + 10500;
   let binary;
   try {
-    binary = locateCodex();
+    binary = locate();
   } catch {
-    return error('未找到 Codex 命令行工具。请安装 Codex CLI，重开 AgentOffice 后再检查。');
+    // A desktop-only install may not have a standalone CLI.
   }
+  if (binary) {
+    const result = await run(binary, apply, 7500);
+    if (result) return result;
+  }
+  const bundled = await desktop();
+  if (bundled && !samePath(binary, bundled) && deadline - Date.now() > 500) {
+    const result = await run(bundled, apply, deadline - Date.now());
+    if (result) return result;
+  }
+  if (!binary && !bundled) return error('未找到 Codex 命令行工具。请安装 Codex CLI，重开 AgentOffice 后再检查。');
+  return error('本机的 Codex CLI 无法读取配置。请检查版本兼容性和 config.toml，暂时无需重新注册。');
+}
+
+// Only configuration RPCs over local stdio. Do not log raw config, stderr
+// or RPC errors, which may contain unrelated credentials.
+async function runClient(binary, apply, timeout) {
   const child = spawn(binary, ['app-server'], {
     cwd: __dirname,
     windowsHide: true,
-    timeout: 9000,
+    timeout,
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   child.on('error', () => child.stdout.destroy());
   child.stdin.on('error', () => child.kill());
-  let id = 0;
+  let id = 0,
+    receivedConfig = false;
   const send = (data) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
   async function rpc(method, params) {
     send({ id: ++id, method, params });
@@ -128,6 +169,7 @@ async function setup(apply = false) {
       const reply = JSON.parse(line.value);
       if (reply.id !== id || reply.method) continue;
       if (reply.error) throw new Error();
+      if (method === 'config/read') receivedConfig = true;
       return reply.result;
     }
   }
@@ -136,7 +178,9 @@ async function setup(apply = false) {
     send({ method: 'initialized', params: {} });
     return await configure(rpc, apply);
   } catch {
-    return error('读不到 Codex 配置。请检查 config.toml 是否有效，或更新 Codex CLI 后重试。');
+    // Switching binaries is only safe before the first successful read.
+    // Never repeat a write or bypass a disabled/conflicting registration.
+    return receivedConfig ? error('无法确认 Codex 配置，请重新检查。') : null;
   } finally {
     child.stdin.end();
     // Some CLI versions keep watching for config changes after stdin closes.
@@ -152,7 +196,7 @@ async function main(args) {
     process.exitCode = 2;
     return;
   }
-  const result = await setup(flags[0] === '--apply');
+  const result = probe() || (await checkClients(flags[0] === '--apply'));
   if (args.includes('--json')) console.log(JSON.stringify(result));
   else {
     console.log(result.message);
@@ -170,4 +214,4 @@ if (require.main === module)
     console.error('AgentOffice 接入检查失败。请检查本机运行环境。');
     process.exitCode = 1;
   });
-module.exports = { configure };
+module.exports = { configure, checkClients };
