@@ -103,6 +103,43 @@ async function verifySetupPrompt(app, p) {
   }
 }
 
+async function verifyTheme(p, theme) {
+  const dark = theme === 'dark';
+  const label = dark ? '深色' : '浅色';
+  const control = p.getByRole('switch', { name: '深色模式', checked: dark });
+  await control.waitFor();
+  await p.waitForFunction(() => {
+    const button = document.querySelector('.theme-switch');
+    const transform = getComputedStyle(button.querySelector('.theme-thumb')).transform;
+    return (
+      getComputedStyle(button.lastElementChild).opacity === '1' &&
+      (transform === 'none' || Math.abs(new DOMMatrixReadOnly(transform).m41) < 1)
+    );
+  });
+  assert.equal(await control.innerText(), label);
+  assert.equal(
+    await control.getAttribute('title'),
+    '当前为' + label + '模式，点击切换至' + (dark ? '浅色' : '深色') + '模式',
+  );
+  const info = await control.evaluate((button) => {
+    const box = button.getBoundingClientRect();
+    const search = document.querySelector('.findbtn').getBoundingClientRect();
+    const icon = button.querySelector('svg').getBoundingClientRect();
+    return {
+      theme: document.documentElement.dataset.theme,
+      saved: localStorage.getItem('office-theme'),
+      iconRight: icon.x + icon.width / 2 > box.x + box.width / 2,
+      centered: Math.abs(icon.y + icon.height / 2 - box.y - box.height / 2) <= 1,
+      fits:
+        box.height === search.height &&
+        box.y === search.y &&
+        box.x > search.right &&
+        button.scrollWidth <= button.clientWidth,
+    };
+  });
+  assert.deepEqual(info, { theme, saved: theme, iconRight: dark, centered: true, fits: true });
+}
+
 // Compare rendered edges in CSS pixels. Functional clicks alone missed a 39 px select next to a 31 px button.
 async function verifyControlRows(app, p) {
   const changePage = async (name) => p.locator('.sidebar').getByTitle(name, { exact: true }).click();
@@ -201,7 +238,10 @@ async function verifyControlRows(app, p) {
       await p.locator('.preview-controls').getByText('已刷新').waitFor();
       assert.deepEqual(await row(preview, 2), bounds, 'Refreshing must not resize the controls');
       await select.selectOption('');
-      await p.getByTitle('切换至' + next).click();
+      const toggle = p.getByRole('switch', { name: '深色模式' });
+      if (w === 1510) await toggle.click();
+      else await toggle.press(next === '浅色' ? 'Space' : 'Enter');
+      await verifyTheme(p, next === '浅色' ? 'light' : 'dark');
     }
     // Stress the rendered select without writing a name to the project database.
     const fits = await p.getByLabel('选择查看范围').evaluate((el) => {
@@ -259,6 +299,8 @@ async function verifyControlRows(app, p) {
       await wait(260);
     };
     await verifyControlRows(app, p);
+    await p.getByRole('switch', { name: '深色模式' }).click();
+    await verifyTheme(p, 'light');
     await p.keyboard.press('Control+k');
     const finder = p.getByRole('dialog').getByRole('combobox');
     await finder.fill('工作包');
@@ -379,6 +421,7 @@ async function verifyControlRows(app, p) {
   try {
     const p = await two.firstWindow();
     await p.getByText('另一会话丁', { exact: true }).waitFor({ timeout: 6000 });
+    await verifyTheme(p, 'light');
     console.log('Restart persistence ready', db);
   } finally {
     await two.close();

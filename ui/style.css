@@ -313,6 +313,40 @@ h3 {
 .titlebar button {
   -webkit-app-region: no-drag;
 }
+.theme-switch {
+  width: 72px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--edge);
+  background: var(--canvas);
+  color: var(--body);
+  font:
+    500 12px/16px 'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    sans-serif;
+  transition:
+    border-color 0.16s,
+    transform 0.14s var(--ease);
+}
+.theme-switch:hover {
+  border-color: var(--muter);
+}
+.theme-switch:focus-visible {
+  outline-offset: 2px;
+}
+.theme-thumb {
+  width: 24px;
+  height: 24px;
+  background: var(--gold);
+  color: #6c3c04;
+}
+.theme-switch[aria-checked='true'] {
+  flex-direction: row-reverse;
+}
+.theme-switch[aria-checked='true'] .theme-thumb {
+  background: #c7d4e6;
+  color: #2a3950;
+}
 .brand {
   display: flex;
   gap: 9px;

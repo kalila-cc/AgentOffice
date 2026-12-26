@@ -2,8 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion';
 import {
-  Sun,
-  Moon,
   MagnifyingGlass,
   FolderSimple,
   Check,
@@ -17,6 +15,7 @@ import '@fontsource-variable/geist';
 import '@fontsource/geist-mono/latin-400.css';
 import './style.css';
 import { Context, Logo, labels, IconButton, Add } from './shared';
+import ThemeSwitch from './ThemeSwitch';
 import Finder from './Finder';
 import Org from './Org';
 const Pages = React.lazy(() => import('./Pages'));
@@ -63,7 +62,7 @@ function App() {
       if (ev?.message) notify(ev.message, ev.error);
     });
   }, []);
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('office-theme', theme);
     api('theme', { mode: theme }).catch((e) => notify(e.message, true));
@@ -248,11 +247,7 @@ function App() {
                 <MagnifyingGlass size={16} />
                 搜索<kbd>Ctrl K</kbd>
               </button>
-              <IconButton
-                icon={theme === 'dark' ? Sun : Moon}
-                label={theme === 'dark' ? '切换至浅色' : '切换至深色'}
-                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-              />
+              <ThemeSwitch theme={theme} onChange={setTheme} />
               <IconButton
                 icon={ArrowClockwise}
                 label="刷新项目数据"
