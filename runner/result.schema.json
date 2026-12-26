@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "files", "verification"],
+  "properties": {
+    "status": { "type": "string", "enum": ["submitted", "blocked"] },
+    "summary": { "type": "string" },
+    "files": { "type": "array", "items": { "type": "string" } },
+    "verification": { "type": "string" }
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "agentoffice",
+  "version": "0.1.0",
+  "description": "面向 Codex 的本地协作台",
+  "main": "main.cjs",
+  "scripts": {
+    "test": "node --no-warnings --test",
+    "build": "vite build",
+    "start": "electron .",
+    "pack": "npm run build && node package.cjs",
+    "test:desktop": "node --no-warnings scripts/desktop-check.cjs"
+  },
+  "type": "commonjs",
+  "dependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
+    "@fontsource/geist-mono": "^6.0.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "framer-motion": "^15.0.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@electron/get": "^5.1.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^42.11.18",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3",
+    "resedit": "^3.1.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.6"
+  },
+  "productName": "AgentOffice"
+}

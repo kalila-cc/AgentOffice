@@ -1,0 +1,281 @@
+'use strict';
+
+// Explicit whitelist shared by MCP and the command line client. No process
+// spawning, workspace selection, SQL or model execution is exposed as a tool.
+const { decisionView } = require('./status.cjs');
+const instructions =
+  '用 list 查找项目。决策前调用 status，传入自己的 memberId 并保存 cursor。下次被唤醒时，以相同的查询范围调用 changes 读取新事件。用 snapshot 和 packId 查看单项任务。写操作带自己的 actorId。按可独立验收的成果分配任务，汇总后只向直属上级汇报。渲染、视频转码、大批量素材生成、全量编译等高负载任务先标记 workload=heavy。必须在 startPack 成功后再开工。失败就结束本轮，等待重新调度，不轮询。工具只能管理本机协作记录。';
+const str = { type: 'string' };
+const id = { type: 'string', minLength: 1, maxLength: 256 };
+const text = { type: 'string', maxLength: 4000 };
+const bool = { type: 'boolean' };
+const ids = { type: 'array', items: id, uniqueItems: true };
+const choice = (...options) => ({ type: 'string', enum: options });
+const int = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+const person = { name: str, description: text };
+const login = { sessionId: { type: 'string', maxLength: 256 } };
+const lead = { ...person, leadName: str, ...login };
+const cap = { maxActive: int(1, 100) };
+const member = { ...person, ...login, departmentId: id, role: str, effort: choice('medium', 'high', 'xhigh') };
+const workload = {
+  ...choice('normal', 'heavy'),
+  description: '渲染、视频转码、大批量素材生成、全量编译等高负载工作须设 heavy，受跨项目并发限制。',
+};
+const pack = {
+  title: str,
+  description: text,
+  criteria: text,
+  assigneeId: id,
+  reviewerId: id,
+  dependsOn: ids,
+  workload,
+};
+const pagination = { limit: int(1, 100), offset: int(0, Number.MAX_SAFE_INTEGER) };
+const tools = [];
+function add(name, description, properties, required, readOnly = false, destructive = !readOnly) {
+  const fields = readOnly || name === 'createProject' ? properties : { ...properties, actorId: id };
+  tools.push({
+    name,
+    description,
+    inputSchema: { type: 'object', properties: fields, required, additionalProperties: false },
+    annotations: { readOnlyHint: readOnly, destructiveHint: destructive, openWorldHint: false },
+  });
+}
+add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
+const scope = { projectId: id, memberId: id, departmentId: id, limit: int(1, 100) };
+add(
+  'status',
+  '按 memberId 查询项目、部门或个人的进度。返回受阻、待验收和可开始的任务，以及直属汇报、同岗位成员的工作量和剩余名额。可按 departmentId 缩小范围。每类默认 8 条。保存 cursor。',
+  scope,
+  ['projectId'],
+  true,
+);
+add(
+  'changes',
+  '传入上次 status 或 changes 返回的 cursor，保持查询范围不变。按记录顺序读取新事件，默认 20 条。hasMore 为真时继续翻页，出现 refresh 时重新调用 status。无变化则结束本轮，不轮询。',
+  { ...scope, cursor: id },
+  ['projectId', 'cursor'],
+  true,
+);
+add(
+  'snapshot',
+  '查询项目概览，用 view 指定团队、任务、汇报或活动记录。传 packId 默认返回该任务详情，传 memberId 筛选成员相关记录。每页默认 20 条。仅在需要全部原始记录时使用 view=all。',
+  {
+    projectId: id,
+    view: choice('summary', 'team', 'packs', 'reports', 'events', 'all'),
+    memberId: id,
+    packId: id,
+    ...pagination,
+  },
+  ['projectId'],
+  true,
+);
+add(
+  'inbox',
+  '查询指定成员尚未读取的汇报，最新优先，不改变已读状态。',
+  { memberId: id, ...pagination },
+  ['memberId'],
+  true,
+);
+add(
+  'createProject',
+  '创建项目并注册负责人，返回 leadId。可指定负责人的真实会话 ID。',
+  { ...lead, ...cap },
+  ['name'],
+  false,
+  false,
+);
+add('updateProject', '修改目标、并发上限或归档状态。', { projectId: id, ...person, ...cap, archived: bool }, [
+  'projectId',
+]);
+add(
+  'createDepartment',
+  '创建部门与部门负责人。返回 leadId。',
+  { projectId: id, ...lead },
+  ['projectId', 'name'],
+  false,
+  false,
+);
+add('updateDepartment', '调整部门名称或职责。', { departmentId: id, ...person }, ['departmentId']);
+add(
+  'createMember',
+  '添加一名成员。同一岗位可有多人。整理信息用 medium，复杂任务用 xhigh。',
+  member,
+  ['departmentId', 'name', 'role'],
+  false,
+  false,
+);
+add(
+  'updateMember',
+  '更新资料、调岗、休眠或绑定唯一会话。sessionId 传空字符串解绑。',
+  {
+    memberId: id,
+    ...member,
+    status: choice('idle', 'working', 'waiting', 'sleeping'),
+  },
+  ['memberId'],
+);
+add(
+  'createPack',
+  '分配一项可独立验收的任务。criteria 填验收标准，dependsOn 填需要先通过验收的任务 ID。默认由直属负责人验收。',
+  { projectId: id, ...pack, workload: { ...workload, default: 'normal' } },
+  ['projectId', 'title', 'assigneeId'],
+  false,
+  false,
+);
+add('updatePack', '修改任务内容、分工、依赖或负载等级。省略 workload 时保留原值。', { packId: id, ...pack }, [
+  'packId',
+]);
+add(
+  'startPack',
+  '申请开始任务、按意见修改或恢复受阻任务。高负载工作先标记 heavy。成功后才可执行，失败则结束本轮等待，禁止轮询。此调用不启动模型。',
+  { packId: id },
+  ['packId'],
+);
+add(
+  'progressPack',
+  '记录 0–99 的完成百分比，不会自动向上级汇报。',
+  { packId: id, progress: int(0, 99), note: text },
+  ['packId', 'progress'],
+);
+add('blockPack', '记录任务受阻的原因，释放执行名额。', { packId: id, reason: text }, ['packId', 'reason']);
+add(
+  'submitPack',
+  '提交成果位置及交付说明，转为待验收。',
+  { packId: id, output: { type: 'string', maxLength: 60000 } },
+  ['packId', 'output'],
+);
+add(
+  'reviewPack',
+  '通过验收或将原任务退回给执行人修改。退回必须提供修改意见 feedback。',
+  { packId: id, accept: bool, feedback: text },
+  ['packId', 'accept'],
+);
+add(
+  'report',
+  '将整理后的汇报发给直属负责人。项目负责人提交给用户。仅在确需立即介入时用 urgent。',
+  {
+    fromId: id,
+    text,
+    level: choice('normal', 'important', 'urgent'),
+  },
+  ['fromId', 'text'],
+  false,
+  false,
+);
+add('readReports', '批量将收件箱内已处理的汇报标为已读。', { projectId: id, ids: { ...ids, minItems: 1 } }, [
+  'projectId',
+  'ids',
+]);
+
+function validate(value, spec, key) {
+  if (spec.type === 'array') {
+    if (!Array.isArray(value) || value.length < (spec.minItems ?? 0)) throw Error(key + ' 需要 ID 数组');
+    const result = value.map((x) => validate(x, spec.items, key));
+    if (new Set(result).size !== result.length) throw Error(key + ' 中不能重复');
+    return result;
+  }
+  if (spec.type === 'integer') {
+    if (!Number.isSafeInteger(value) || value < spec.minimum || value > spec.maximum) {
+      throw Error(key + ' 需要 ' + spec.minimum + ' 到 ' + spec.maximum + ' 的整数');
+    }
+    return value;
+  }
+  if (typeof value !== spec.type) throw Error(key + ' 类型应为 ' + spec.type);
+  if (spec.type === 'string') {
+    value = value.trim();
+    if (
+      value.length < (spec.minLength ?? 0) ||
+      value.length > (spec.maxLength ?? Infinity) ||
+      value.includes('\0')
+    ) {
+      throw Error(key + ' 内容或长度不符合要求');
+    }
+    if (spec.enum && !spec.enum.includes(value)) throw Error(key + ' 可选 ' + spec.enum.join(' / '));
+  }
+  return value;
+}
+
+function page(items, { offset = 0, limit = 20 }) {
+  return { total: items.length, offset, items: items.slice(offset, offset + limit) };
+}
+function counts(items, key) {
+  const result = {};
+  for (const row of items) result[row[key]] = (result[row[key]] || 0) + 1;
+  return result;
+}
+function snapshot(db, args) {
+  const { projectId, memberId, packId, view = packId ? 'packs' : 'summary' } = args;
+  if (view === 'all' && Object.keys(args).some((k) => !['projectId', 'view'].includes(k))) {
+    throw Error('view=all 不接受筛选或分页，请选用具体视图');
+  }
+  if (packId && !['packs', 'events'].includes(view)) throw Error('packId 仅可用于 packs 或 events');
+  const raw = db.call('snapshot', { projectId });
+  if (view === 'all') return raw;
+  const selected = raw.members.find((m) => m.id === memberId);
+  if (memberId && !selected) throw Error('该项目中找不到指定成员');
+  const packs = raw.packs.filter(
+    (p) => (!memberId || p.assigneeId === memberId || p.reviewerId === memberId) && (!packId || p.id === packId),
+  );
+  if (packId && !packs.length) throw Error('找不到符合条件的任务');
+  const reports = raw.reports.filter((r) => !memberId || r.toId === memberId || r.fromId === memberId);
+  switch (view) {
+    case 'team':
+      return { departments: raw.departments, members: page(selected ? [selected] : raw.members, args) };
+    case 'packs':
+      if (packId) return packs[0];
+      return page(
+        packs.map(({ id, title, status, progress, assigneeId, reviewerId, dependsOn, revision, workload }) => ({
+          id,
+          title,
+          status,
+          progress,
+          assigneeId,
+          reviewerId,
+          dependsOn,
+          revision,
+          workload,
+        })),
+        args,
+      );
+    case 'reports':
+      return page(reports, args);
+    case 'events':
+      return page(
+        raw.events.filter((e) => (!packId || e.packId === packId) && (!memberId || e.memberId === memberId)),
+        args,
+      );
+    default:
+      return {
+        project: raw.project,
+        departments: raw.departments.length,
+        ...(selected ? { member: selected } : { members: counts(raw.members, 'status') }),
+        packs: counts(packs, 'status'),
+        totalPacks: packs.length,
+        unread: reports.filter((r) => !r.read && (!memberId || r.toId === memberId)).length,
+      };
+  }
+}
+
+function invoke(db, name, params = {}) {
+  const spec = tools.find((t) => t.name === name)?.inputSchema;
+  if (!spec) throw Error('未知操作 ' + name);
+  if (!params || typeof params !== 'object' || Array.isArray(params)) throw Error('参数应为 JSON 对象');
+  const args = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (!Object.hasOwn(spec.properties, k)) throw Error('未知参数 ' + k);
+    args[k] = validate(v, spec.properties[k], k);
+  }
+  for (const key of spec.required) {
+    if (!Object.hasOwn(args, key) || args[key] === '') throw Error('缺少必填项 ' + key);
+  }
+  if (name === 'status' || name === 'changes') return decisionView(db, args);
+  if (name === 'snapshot') return snapshot(db, args);
+  if (name === 'inbox') return page(db.call('inbox', { memberId: args.memberId }), args);
+  return db.call(name, args);
+}
+function open() {
+  const { Store } = require('../core/store.cjs');
+  return new Store();
+}
+module.exports = { tools, open, invoke, instructions };

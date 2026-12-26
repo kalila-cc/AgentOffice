@@ -1,0 +1,27 @@
+# Dependencies, build output and test fixtures
+node_modules/
+/dist/
+/release/
+/work/
+/coverage/
+/AgentOffice-source*.zip
+*.log
+
+# Local project data and Codex state
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+managed-threads/
+electron-state/
+.codex/auth.json
+.env
+.env.*
+!.env.example
+
+# Desktop metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
