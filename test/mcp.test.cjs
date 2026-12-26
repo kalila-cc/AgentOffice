@@ -59,9 +59,9 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     assert.deepEqual(responses[3].result, {});
     const tools = responses[4].result.tools;
     assert.match(responses[2].result.instructions, /guide/);
-    assert.equal(tools.length, 21);
+    assert.equal(tools.length, 23);
     assert.equal(new Set(tools.map((x) => x.name)).size, tools.length);
-    for (const tool of ['guide', 'status', 'changes'])
+    for (const tool of ['guide', 'status', 'changes', 'context'])
       assert.equal(tools.find((t) => t.name === tool).annotations.readOnlyHint, true);
     assert.equal(
       tools.some((t) => t.name === 'setLimits'),
@@ -100,7 +100,17 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
       .sort(),
     [...doc.matchAll(/^## (.+)$/gm)].map((m) => m[1]).sort(),
   );
-  for (const topic of ['project', 'sessions', 'department', 'worker', 'reporting', 'workload', 'all'])
+  for (const topic of [
+    'project',
+    'sessions',
+    'context',
+    'department',
+    'worker',
+    'review',
+    'reporting',
+    'workload',
+    'all',
+  ])
     assert.ok(topics.includes(topic));
 
   const requests = [
@@ -319,10 +329,22 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     await call('progressPack', { ...active, progress: 65, note: '已完成初稿' });
     await call('submitPack', { ...active, output: 'v1/\n初稿' });
     await call('reviewPack', { ...active, accept: true }, true);
-    await call('reviewPack', { packId: pack.id, actorId: dept.leadId, accept: false, feedback: '调整步伐' });
+    const review = { packId: pack.id, actorId: dept.leadId, expectedRevision: 1 };
+    assert.match(await call('reviewPack', { packId: pack.id, accept: true }, true), /actorId/);
+    const redo = await call('reviewPack', { ...review, accept: false, feedback: '调整步伐' });
+    assert.equal(redo.handoff.memberId, worker.id);
+    assert.equal(redo.handoff.packId, pack.id);
+    assert.equal(redo.handoff.sessionId, 'thread-c');
+    assert.match(await call('startPack', { packId: pack.id }, true), /actorId/);
+    assert.match(await call('startPack', { packId: pack.id, actorId: dept.leadId }, true), /仅执行人/);
+    assert.match(
+      await call('updatePack', { packId: pack.id, actorId: p.leadId, assigneeId: p.leadId }, true),
+      /原执行人/,
+    );
     await call('startPack', active);
     await call('submitPack', { ...active, output: 'v2/\n已修订' });
-    await call('reviewPack', { packId: pack.id, actorId: dept.leadId, accept: true });
+    assert.match(await call('reviewPack', { ...review, accept: true }, true), /版本已变化/);
+    await call('reviewPack', { ...review, expectedRevision: 2, accept: true });
     const short = await call('snapshot', { projectId, view: 'packs', memberId: worker.id });
     assert.equal(short.items[0].status, 'done');
     assert.equal(short.items[0].workload, 'heavy');

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { executeCodex, isThreadId } = require('./codex.cjs');
-const { authorizationStamp } = require('./queue.cjs');
+const { authorizationStamp, applicableContext } = require('./queue.cjs');
 
 function within(dir, file) {
   const relative = path.relative(dir, file);
@@ -35,8 +35,21 @@ function checkedWorkspace(workspacePath, dataDir) {
 function buildPrompt(snapshot, pack, member, status) {
   const { project, departments, packs } = snapshot;
   const department = departments.find((d) => d.id === member.departmentId);
+  const notes = applicableContext(snapshot, member);
+  const context = [];
+  let remaining = 12000;
+  for (const { title, version, content, source } of notes) {
+    const size = title.length + source.length + content.length;
+    if (size > remaining) break;
+    remaining -= size;
+    context.push({ title, version, content, source });
+  }
   const material = {
     开工前的协作状态: status,
+    共享上下文: context,
+    ...(notes.length > context.length
+      ? { 未附规范条数: notes.length - context.length, 提示: '如缺少必要规范，返回 blocked 说明缺口。' }
+      : {}),
     项目: project.name,
     目标: project.description,
     部门: department?.name,
@@ -51,9 +64,11 @@ function buildPrompt(snapshot, pack, member, status) {
       .map((p) => ({ 名称: p.title, 交付摘要: (p.output || '').slice(0, 1200) })),
     上次交付: (pack.output || '').slice(0, 3000),
     修改意见或受阻原因: pack.feedback,
+    ...(pack.reworkFeedback ? { 返工要求: pack.reworkFeedback } : {}),
   };
   return [
     '你是 AgentOffice 中执行单个任务的成员。本轮只做以下获准的工作，完成自检后立即结束。',
+    '验收他人成果时只检查和记录问题，不代修。发现问题时返回 blocked，写明原任务、问题位置和复验标准，由负责人退回原执行人。自己被退回的任务按修改要求修正并自检。',
     pack.workload === 'heavy'
       ? '本轮为高负载任务。一次只运行一个高负载步骤，构建、渲染、转码等使用串行或最多两个工作线程，勿另起后台任务，遇到资源不足请返回 blocked。'
       : '本轮为普通任务。不得启动批量渲染、全量编译、大规模转码等高负载步骤。确需高负载处理时请返回 blocked，说明原因并请求将任务改为高负载任务后再执行。',
@@ -203,7 +218,12 @@ function createRunner({ store, onChange = () => {}, dataDir, execute = executeCo
       controller,
     };
     try {
-      store.call('startPack', { ...expected, expectedStatus: pack.status, expectedUpdatedAt: pack.updatedAt });
+      store.call('startPack', {
+        ...expected,
+        expectedStatus: pack.status,
+        expectedUpdatedAt: pack.updatedAt,
+        expectedContext: applicableContext(snapshot, member).map((entry) => entry.revision),
+      });
     } catch (err) {
       // Capacity can change between queue inspection and BEGIN IMMEDIATE.
       // Only this transaction's pre-start refusal may keep a grant pending.

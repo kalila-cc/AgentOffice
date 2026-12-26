@@ -199,6 +199,12 @@ function Detail({ p }) {
           <p>{p.feedback}</p>
         </div>
       )}
+      {p.reworkFeedback && (
+        <div className="note">
+          <b>仍需完成的修改</b>
+          <p>{p.reworkFeedback}</p>
+        </div>
+      )}
       {p.revision >= 3 && p.status === 'rework' && (
         <div className="note warn">这项任务已多次退回。建议先和验收人确认修改要求。</div>
       )}
@@ -244,7 +250,7 @@ function Detail({ p }) {
   );
 }
 export default function Modal() {
-  const { data, byId, modal, open, close, write, load, toast } = useDesk();
+  const { data, byId, modal, open, close, write, load, toast, setContextId } = useDesk();
   const { project, departments, members, packs } = data;
   const { type: t, id } = modal;
   const m = byId[id],
@@ -256,11 +262,13 @@ export default function Modal() {
     p?.assigneeId || modal.assignee || members.find((x) => x.kind === 'worker')?.id || project.leadId,
   );
   const [from, choose] = useState(m?.id || project.leadId);
+  const [reviewRevision] = useState(p?.revision);
   const [error, warn] = useState(''),
     [busy, wait] = useState(false);
   const ref = useRef();
   const personOptions = members.map((x) => [x.id, x.name + ' · ' + x.role]);
   const label = {
+    context: edit ? '编辑条目' : '新建条目',
     project: edit ? '编辑项目' : '新建项目',
     department: edit ? '编辑部门' : '新建部门',
     person: edit ? '编辑成员' : '添加成员',
@@ -297,6 +305,25 @@ export default function Modal() {
     warn('');
     try {
       switch (t) {
+        case 'context': {
+          const result = await write(
+            'saveContext',
+            {
+              projectId,
+              title: fields.title,
+              content: fields.content,
+              source: fields.source,
+              ...(edit
+                ? { contextId: id, expectedVersion: modal.entry.version }
+                : fields.departmentId
+                  ? { departmentId: fields.departmentId }
+                  : {}),
+            },
+            '共享上下文已保存',
+          );
+          setContextId(result.id);
+          break;
+        }
         case 'project':
           await write(
             edit ? 'updateProject' : 'createProject',
@@ -349,8 +376,8 @@ export default function Modal() {
         case 'reject':
           await write(
             'reviewPack',
-            { packId: id, accept: t === 'accept', ...fields },
-            t === 'accept' ? '已通过验收' : '已退回给执行人修改',
+            { packId: id, accept: t === 'accept', expectedRevision: reviewRevision, ...fields },
+            t === 'accept' ? '已通过验收' : '已退回给「' + byId[p.assigneeId].name + '」修改',
           );
           return open('view', id);
         default:
@@ -363,7 +390,7 @@ export default function Modal() {
       wait(false);
     }
   }
-  const wide = t === 'view' || t === 'pack';
+  const wide = t === 'view' || t === 'pack' || t === 'context';
   return (
     <motion.dialog
       ref={ref}
@@ -388,6 +415,43 @@ export default function Modal() {
         </div>
         <div className="modal-body">
           {t === 'view' && p && <Detail p={p} />}
+          {t === 'context' && (
+            <>
+              <Field
+                name="title"
+                label="标题"
+                required
+                maxLength={100}
+                value={modal.entry?.title}
+                placeholder="例如，提交前的自检清单"
+              />
+              {!edit && (
+                <Field
+                  name="departmentId"
+                  label="适用范围"
+                  list={[['', '整个项目'], ...departments.map((d) => [d.id, d.name])]}
+                />
+              )}
+              <Field
+                name="content"
+                label="正文"
+                required
+                area={9}
+                maxLength={6000}
+                value={modal.entry?.content}
+                placeholder="写下适用条件、具体做法和验收方法。"
+                hint="请勿填写密钥、凭据或私人信息。每条最多 6000 字。"
+              />
+              <Field
+                name="source"
+                label="来源（选填）"
+                maxLength={400}
+                value={modal.entry?.source}
+                placeholder="例如，工程内的文档路径或决策日期"
+                hint="仅记录出处，不会自动读取文件。"
+              />
+            </>
+          )}
           {['project', 'department'].includes(t) && (
             <>
               <Field
@@ -489,7 +553,8 @@ export default function Modal() {
                 <Field
                   name="assigneeId"
                   label="执行人"
-                  list={personOptions}
+                  list={p?.revision ? personOptions.filter(([key]) => key !== p.reviewerId) : personOptions}
+                  hint={p?.revision ? '返工由原执行人负责。只有确需交接时才更换，验收人不能接手。' : undefined}
                   value={assignee}
                   onChange={(e) => pick(e.target.value)}
                 />
@@ -633,13 +698,11 @@ export default function Modal() {
               label={t === 'reject' ? '修改要求' : '验收意见'}
               hint={
                 t === 'reject'
-                  ? '退回后，任务进度会重置为 0%。本次提交和修改要求会保留在任务记录中。'
+                  ? '原任务将退回给「' + byId[p.assigneeId].name + '」修改，进度重置为 0%。请等对方提交新版后复验。'
                   : '通过后，任务进度将变为 100%。'
               }
               required={t === 'reject'}
-              placeholder={
-                t === 'reject' ? '指出哪里需要修改，以及怎样才算通过。' : '填写检查结果或给执行人的反馈。'
-              }
+              placeholder={t === 'reject' ? '写明问题位置、实际表现和复验标准。' : '填写检查结果或给执行人的反馈。'}
             />
           )}
           {t === 'archive' && (
@@ -669,6 +732,7 @@ export default function Modal() {
                       person: '保存成员',
                       pack: '保存任务',
                       report: '提交汇报',
+                      context: '保存条目',
                     }[t] || label}
               </button>
             </>

@@ -111,6 +111,7 @@ async function verifySetupPrompt(app, p, projectId) {
       /现有及后续新增.*一线成员.*侧栏 Codex 会话.*复用已有会话.*不用子代理.*返工消息.*无需.*再次确认.*dispatch/,
     );
     assert.doesNotMatch(collaboration, /已确认的分工|浮岛物语|undefined/);
+    assert.match(collaboration, /reviewPack.*原执行人.*不代修/);
     if (projectId) {
       assert.ok(collaboration.includes(projectId));
       assert.match(await team.innerText(), /已绑定 0 \/ 4 人/);
@@ -381,11 +382,20 @@ async function verifyControlRows(app, p) {
     await input('output', '第一版');
     await button('提交验收');
     await button('退回修改');
+    await p
+      .locator('dialog[open]')
+      .getByText(/退回给「丙」修改/)
+      .waitFor();
     await input('feedback', '修改朝向');
     await button('退回修改');
     await button('关闭对话框');
     await hit('动作整理与导出');
     await button('编辑');
+    await p
+      .locator('dialog[open]')
+      .getByText(/验收人不能接手/)
+      .waitFor();
+    assert.equal(await p.locator('[name=assigneeId] option').filter({ hasText: '乙' }).count(), 0);
     await p.locator('[name=workload]').selectOption('normal');
     await button('保存任务');
     await button('标记为进行中');
@@ -433,6 +443,49 @@ async function verifyControlRows(app, p) {
     await p.locator('.live-summary').waitFor();
     await p.locator('.setup-panel').getByText('正在检查…').waitFor({ state: 'hidden', timeout: 15000 });
     await verifySetupPrompt(app, p, pr.id);
+    await hit('共享上下文');
+    await hit('新建条目');
+    await input('title', '文件检查');
+    await input('content', '检查导出结果');
+    await input('source', 'docs/checks.md');
+    await button('保存条目');
+    const reader = p.locator('.context-reader');
+    await reader.getByText('检查导出结果').waitFor();
+    await reader.getByText('编辑条目').click();
+    await input('content', '检查文件名和导出结果');
+    await button('保存条目');
+    await p.getByLabel('查看版本').selectOption('1');
+    await reader.getByText('检查导出结果', { exact: true }).waitFor();
+    await reader.getByText('返回当前版本').click();
+    await reader.getByText('归档', { exact: true }).click();
+    await p.locator('.context-tabs').getByText('已归档').click();
+    await reader.getByText('恢复条目').click();
+    await p.locator('.context-tabs').getByText('使用中').click();
+    await p.getByLabel('搜索共享上下文').fill('checks.md');
+    await reader.getByText('检查文件名和导出结果').waitFor();
+    await p.getByLabel('搜索共享上下文').fill('无结果');
+    await p.locator('.context-empty').waitFor();
+    await p.getByLabel('搜索共享上下文').fill('');
+    await reader.getByText('编辑条目').click();
+    await input('content', '未提交草稿');
+    const external = new Store(db);
+    const note = external.call('context', { projectId: pr.id }).items[0];
+    external.call('saveContext', {
+      projectId: pr.id,
+      contextId: note.id,
+      expectedVersion: note.version,
+      content: '外部更新',
+    });
+    external.close();
+    await reader.getByText('外部更新').waitFor();
+    await button('保存条目');
+    await p
+      .locator('dialog')
+      .getByText(/版本已变化/)
+      .waitFor();
+    assert.equal(await p.locator('dialog [name="content"]').inputValue(), '未提交草稿');
+    await button('取消');
+    console.log('Shared context, version history, archive, restore and concurrent editing verified');
     await hit('组织架构');
     console.log('Activity, inbox, resources and IPC automatic refresh ready');
     assert.deepEqual(errors, []);

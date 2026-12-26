@@ -23,6 +23,7 @@ import {
   Buildings,
   FileText,
   Stack,
+  BookOpenText,
 } from '@phosphor-icons/react';
 
 export const Context = createContext(null);
@@ -44,6 +45,7 @@ export const labels = {
   packs: ['任务', Package],
   review: ['验收中心', CheckCircle],
   reports: ['汇报收件箱', Tray],
+  context: ['共享上下文', BookOpenText],
   log: ['活动记录', ClockClockwise],
   bridge: ['接入 Codex', PlugsConnected],
   settings: ['项目设置', GearSix],

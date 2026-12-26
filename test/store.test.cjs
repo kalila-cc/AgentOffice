@@ -364,7 +364,9 @@ test('跨项目、跨进程的重活限额原子生效，普通任务不受影�
 test('旧库保留已有任务，默认普通负载，升级后可改重活，重开保持设置', (t) => {
   const { db, pack, projectId, file } = diskFixture(t);
   const item = pack();
-  db.db.exec('DROP INDEX heavy_work; ALTER TABLE packs DROP COLUMN workload; DROP TABLE officeLimits;');
+  db.db.exec(
+    'DROP INDEX heavy_work; ALTER TABLE packs DROP COLUMN workload; ALTER TABLE packs DROP COLUMN reworkFeedback; DROP TABLE officeLimits;',
+  );
   db.close();
   const migrated = new Store(file, { capacity: fixed });
   try {

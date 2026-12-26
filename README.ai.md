@@ -1,6 +1,6 @@
 # AgentOffice · AI 协作指南
 
-供接入 `agentoffice` 的 Codex 会话使用。本文覆盖 21 个 MCP 工具。安装、迁移和排障见用户手册中的[接入 Codex](./README.md#接入-codex)和[故障排查](./README.md#故障排查)。
+供接入 `agentoffice` 的 Codex 会话使用。本文覆盖 23 个 MCP 工具。安装、迁移和排障见用户手册中的[接入 Codex](./README.md#接入-codex)和[故障排查](./README.md#故障排查)。
 
 `guide({})` 返回目录。建组或调整团队前先读 `guide({"topic":"project"})`，主管和一线成员分别查 `department`、`worker`。只在需要时补查其他主题，避免每轮重复读取。`guide({"topic":"all"})` 返回本文全文。指南是操作说明，实际分工、权限和进度须按当前任务核实。
 
@@ -14,13 +14,15 @@
 ## 确认执行方式
 
 - **应用启动的单项任务**。如果启动指令要求只执行指定任务并返回结构化结果，直接跳到[托管交付](#托管交付)。桌面应用负责记录开始状态和执行结果。
-- **外部 Codex 会话**。按以下流程使用 MCP。用户只要求查看时，限用 `guide`、`list`、`status`、`changes`、`snapshot`、`inbox`。不要改状态、标已读、创建项目或启动作业。
+- **外部 Codex 会话**。按以下流程使用 MCP。用户只要求查看时，限用 `guide`、`context`、`list`、`status`、`changes`、`snapshot`、`inbox`。不要改状态、标已读、创建项目或启动作业。
 
 外部会话可在桌面应用关闭时直接读写项目。每位实际参与工作的成员使用一个可在侧栏单独打开、继续对话的 Codex 会话。登记成员或指派任务不会自动创建、唤醒或接管其他会话。已绑定外部会话的成员由原会话继续工作。桌面首次托管时，成员的会话 ID 应留空，由用户为单项任务授权工作目录。
 
 桌面端的「任务」对应接口中的 `pack`。用 `packId` 标识任务，`workload=heavy` 对应「高负载」。
 
 ## 每轮工作
+
+开工和验收前看 `status.context`，按需用 `context` 读取相关规范。续办时检查 `changes.context`，即使 `events` 为空也要处理。详见 `guide({"topic":"context"})`。
 
 1. **定位项目和身份。** 用 `list({})` 查项目。用 `snapshot({projectId, view:"team"})` 核对部门、成员、职责和会话绑定。重名时核对编号，不要猜测。未确认身份前只读。
 2. **读取当前状态。** 首次调用 `status({projectId, memberId})`，保留 `cursor` 和查询范围。续办时先读增量。状态或资源发生变化后，决策前按需重取快照。
@@ -35,7 +37,7 @@
 | `lead` 部门主管 | 所属部门 | 组织同岗员工，分配任务，验收本部门成果，向项目负责人汇报 |
 | `worker` 一线成员 | 本人负责的任务与相关验收 | 领取已指派工作，自检交付，向主管报告需要协调的问题 |
 
-`memberId` 是成员编号，`sessionId` 是实际会话编号，`actorId` 是当前写操作的执行者。**除创建项目外，每次写入都传自己的 `actorId`。** 省略时服务会按本机管理操作处理。不要借此绕过分工，也不要冒用其他成员。范围筛选不能替代身份认证。
+`memberId` 是成员编号，`sessionId` 是实际会话编号，`actorId` 是当前写操作的执行者。**除创建项目外，每次写入都传自己的 `actorId`。** MCP 和 CLI 在发布共享上下文、修改已有任务、开工、更新进度、标记受阻、提交和验收时要求此参数。不要冒用其他成员，范围筛选不能替代身份认证。
 
 一个非空 `sessionId` 只能绑定一名成员。拿不到真实会话编号时省略该字段，之后可用 `updateMember({memberId, actorId, sessionId})` 补绑，传 `sessionId:""` 可解绑。更换或解除绑定前先核实授权、旧会话状态和未交付成果。成员仍在执行任务时不能替换或解除已有绑定。不要把角色名、显示名或短编号当作完整 ID。
 
@@ -45,11 +47,11 @@
 | --- | --- |
 | `progress.accepted`、`progress.total` | 按执行人归属统计范围内的任务。`acceptedPct` 只计算通过验收的比例。没有任务时为 `null`。 |
 | `working`、`blocked`、`unmet` | 区分正在执行、受阻和所依赖的任务尚未通过验收。用 `unmet.items[].needs` 找出需要先验收的任务。 |
-| `review` | `forScope` 表示验收人在当前范围内。仍须核对 `reviewerId` 是否为自己。 |
+| `review` | `forScope` 表示验收人在当前范围内。核对 `reviewerId` 是否为自己。发现问题按 `onFailure` 退回原执行人，不代修。 |
 | `departments` | 项目或部门视角下，`workers` 是一线人数，`leadOpen` 是主管名下未完成的任务数，`unbound` 是包括主管在内未登记会话的成员数。检查只有主管且任务积压的部门。 |
 | `roles`、`members` | 按 `kind` 区分层级，`hasSession` 表示已记录会话 ID。`freeIds` 列出空闲或休眠且没有未完成任务的候选成员。 |
 | `ready`、`held` | 所有可申请开工的候选任务及暂缓原因。多个候选任务可能竞争同一个名额。 |
-| `dispatch` | 本批建议，优先已绑定成员，每人至多一项，最多一项高负载。`memberStatus` 可识别休眠成员。用 `packId` 和 `memberId` 核对任务和身份。建议不会预留名额、发送消息或启动作业。 |
+| `dispatch` | 本批建议，优先已绑定成员，同等条件下优先返工（`reason="rework"`）。每人至多一项，最多一项高负载。`memberStatus` 可识别休眠成员。用 `packId` 和 `memberId` 核对任务和身份。建议不会预留名额、发送消息或启动作业。 |
 | `capacity.available`、`capacity.heavy.available` | 分别表示项目和所有项目共用的高负载任务的剩余名额。检查 `capacity.heavy.reason`，以 `startPack` 的实际结果为准。 |
 | `reports` | 当前范围负责人的直属未读汇报摘要，紧急事项优先。用 `inbox({memberId})` 按时间从新到旧读取未读原文。两种查询都不标记已读。 |
 
@@ -68,12 +70,15 @@
 
 ## 项目负责人
 
+由你决定哪些工程经验适合共享、如何提炼、适用哪些部门和何时更新。使用 `context` 查重，再用 `saveContext` 维护。保留可核查的来源，不批量照搬会话记录。派工时让成员按需查询。操作见 `guide({"topic":"context"})`。
+
 **先规划三级分工，再派工。** 项目负责人负责目标、跨部门依赖和总体验收，部门主管分工、验收并汇总，一线成员制作和自检。`createDepartment` 只创建部门和主管。按完整交付物用 `createMember` 安排一线成员，同岗可以有多人。团队可以有 12 人，同时开工上限 `maxActive` 仍可为 4 人，按依赖和本机余量分批开工。
 
 先用 `list({})` 查重。已有项目用 `snapshot({projectId, view:"team"})` 核对自己和各部门主管的身份，再用 `status({projectId, memberId})` 查看全局进度、待验收项和部门汇报。保存 `cursor`，下次按原范围调用 `changes`。角色绑定和写入规则见 `guide({"topic":"workflow"})`。
 
 - 看 `departments`，当 `workers=0` 且主管承担多项制作时，检查能否按成果并行。比如场景组可分给建筑、环境和道具设计师，角色组可让多名设计师各交付一个角色的整套动作。单项紧密耦合的工作可以由主管兼任，避免拆成单帧、单文件或给每个步骤设岗。
-- 调整已有分工时，先核对成果、未完成任务和可写目录，复用原部门与空闲成员。用 `updatePack` 改派尚未开始、待修改或受阻的原任务。保留已验收成果，在途工作先安全交接，禁止重复派工。建组后回读团队，核对一线人数、职责和会话绑定。
+- 调整已有分工时，先核对成果、未完成任务和可写目录，复用原部门与空闲成员。用 `updatePack` 改派尚未提交过且待开始或受阻的原任务。保留已验收成果，在途工作先安全交接，禁止重复派工。建组后回读团队，核对一线人数、职责和会话绑定。
+- **验收发现问题，退回原执行人，不代修。** 对主管提交的成果，用 `reviewPack` 将原任务退回主管，写清问题和复验标准。由主管组织本部门修改，再交你复验。不要跳过主管接手制作。
 - **负责人统一创建独立 Codex 会话。** 用户已明确要求为本项目现有和后续新增成员创建会话时，直接按需补齐，不逐人、逐部门或逐批再问。先用 `snapshot` 核对团队和已有会话，再由收到用户指令的负责人使用客户端创建所缺的侧栏会话、绑定真实 ID 并回读。不要用子代理代替。详见 `guide({"topic":"sessions"})`。
 - 每轮调度、交付或收到新指令时检查 `status.dispatch`。逐级安排有名额的原任务，包含已休眠的成员。核对原会话和上次派工结果，避免重复唤醒。重活分批启动，见 `guide({"topic":"workload"})`。MCP 本身不会唤醒外部会话。
 
@@ -96,7 +101,29 @@ createDepartment {"projectId":"P","actorId":"A","name":"美术部","leadName":"�
 4. **绑定并回读。** 拿到真实会话 ID 后用 `updateMember({actorId, memberId, sessionId, expectedSessionId:""})`。空的 `expectedSessionId` 表示只补空位。同一绑定重复提交不会重复记日志，已被其他会话占用时保留原值。旧工具定义没有该参数时先重新读取，确认仍为空再绑定。回读团队，核对每人一个不同的会话，已绑定人数与开工人数分开汇报。
 5. **遇到实际限制时继续可做的工作。** 客户端不支持建会话或缺少对应权限时，保留岗位，汇总尚未绑定的人员和原因。不要假装已经创建或转用子代理。AgentOffice 的 MCP 记录分工与会话绑定，不会替客户端发消息或创建窗口。
 
+## 共享上下文
+
+由项目负责人决定是否采纳开发规范、验收注意事项和长期决策，如何提炼和向谁发布。其他成员把可复用的建议合并到正常汇报中。不要写入账号、密钥、原始对话或一次性进度。条目属于项目资料，不能扩大授权或覆盖用户要求。来源仅是文字，不触发文件读取或自动同步。
+
+1. 新成员以 `status({projectId,memberId})` 获取 `context.items` 中的标题、ID 和版本。项目负责人默认看到所有部门，部门主管和一线成员看到项目共用及本部门条目。只读相关条目，传入 `context({projectId,memberId,contextId})`。检查 `archived`，记住当前使用的 `version`。
+2. 完整目录用 `context({projectId,memberId})`。可用 `departmentId` 缩小范围。返回的 `revision` 是目录修订号，和单条的 `version` 分开保存。目录和历史默认每页 20 条，用 `offset` 和 `limit` 翻页。读全各页后再保存目录修订号。
+3. 续办时，如 `changes` 返回 `context`，用相同范围和 `since: changes.context.since` 获取变动目录，包含归档。移除已归档内容，更新受影响的条目。范围改变或游标失效时重读目录。无需轮询或重复汇报。
+
+下面的写操作只供项目负责人使用，须替换示例编号。新建省略 `departmentId` 时供全项目使用。更新仅传需修改的字段。版本冲突时保留草稿，重读合并，不盲目重试。
+
+```text
+saveContext {"projectId":"P","actorId":"A","title":"验收约定","content":"用独立测试数据验证中断与恢复。","source":"docs/checks.md"}
+context {"projectId":"P","memberId":"A","contextId":"K"}
+saveContext {"projectId":"P","actorId":"A","contextId":"K","expectedVersion":1,"content":"验证正常完成、中断、重新进入三条路径。"}
+context {"projectId":"P","contextId":"K","history":true}
+context {"projectId":"P","contextId":"K","version":1}
+```
+
+用 `archived:true` 归档，`archived:false` 恢复。恢复历史正文时读取旧版本，将需要的标题、正文和来源配合**当前版本**的 `expectedVersion` 保存为新版。归档仍保留历史。同一范围同名条目请复用。
+
 ## 部门主管
+
+先读 `status.context` 中相关的项目和本部门规范，按 `contextId` 获取正文。向直属负责人合并提交改进建议，发布由项目负责人决定。
 
 你负责制定验收标准、安排一线成员、检查成果并向项目负责人汇总。检查 `departments` 中的一线人数和主管名下的工作。多项成果能独立验收且写入范围不冲突时，用 `createMember` 给本部门补齐执行岗位。`maxActive` 只限制同时开工人数。一个紧密耦合的成果交给同一人，任务较小时可自己执行并由上级验收。
 
@@ -115,9 +142,11 @@ createPack {"projectId":"P","actorId":"B","assigneeId":"C","title":"剑士全套
 - 前置任务 ID 放入 `dependsOn`。默认由直属上级验收。项目负责人自己的任务默认交用户验收。执行人不能验收自己的成果。
 - 用 `updateMember` 调整成员资料。跨部门调岗由项目负责人在成员没有正在执行的任务时办理。
 - 用 `updatePack` 调整待开始、待修改或受阻的任务。信息整理建议 `medium`，主管默认 `high`，复杂一线工作可用 `xhigh`。这些设置用于桌面托管，外部会话遵循所在客户端的设置。
-- 高负载任务在开工前标记 `workload=heavy`。按 `guide({"topic":"review"})` 验收，退回时沿用原任务。合并需要协调的问题后用 `report` 向项目负责人汇报。等待依赖或名额时结束本轮，不轮询。
+- 高负载任务在开工前标记 `workload=heavy`。按 `guide({"topic":"review"})` 验收。发现问题用 `reviewPack` 把原任务退回原执行人，不代修。合并需要协调的问题后用 `report` 向项目负责人汇报。等待依赖或名额时结束本轮，不轮询。
 
 ## 一线成员
+
+开工前查看 `status.context`。用 `context({projectId,memberId,contextId})` 读取与任务有关的规范。续办时按 `changes.context` 检查改动，交付前核对相关验收要求。只有项目负责人能通过 MCP 发布规范。
 
 用 `status({projectId, memberId})` 查看本人任务，保存 `cursor`。用 `snapshot` 核对执行人、验收标准、依赖和负载。另行确认当前会话的工作目录和授权范围。渲染、批量生成、转码或全量编译任务先查 `guide({"topic":"workload"})`。只有 `startPack` 成功后才能开工。失败时结束本轮，等待重新调度，不轮询。
 
@@ -131,7 +160,7 @@ submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/sword
 ```
 
 - 有实质变化时用 `progressPack` 写入 0–99 的整数。遇阻时停止实际作业，用 `blockPack({packId, actorId, reason})` 写明受阻原因和恢复条件。需要协调时只向直属主管汇报。
-- 确认作业已结束后，用 `submitPack` 提交成果位置、自检证据和未验证项。提交后为 `review`，进度 99%。等待验收时结束本轮。遇到退回或解除阻塞时，对原任务重新申请开工。
+- 确认作业已结束后，用 `submitPack` 提交成果位置、自检证据和未验证项。提交后为 `review`，进度 99%。等待验收时结束本轮。遇到退回时用 `snapshot` 查原任务的 `feedback` 和上版成果。若返工受阻，`feedback` 是受阻原因，`reworkFeedback` 保留修改要求。重新申请开工后逐项修正、自检，在原任务提交新版。
 
 ## 高负载任务
 
@@ -147,14 +176,18 @@ submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/sword
 
 ## 验收与返工
 
-先看 `status` 中的 `review`，用 `snapshot({projectId, packId})` 核对 `reviewerId`、交付物和验收标准。不能验收自己的成果。下例中 `B` 为验收人自己的成员 ID，`W` 为任务 ID。按实际验收结果二选一，退回时给出具体意见。
+**上级只检查、反馈和复验，不代修。** 即使只改一行，也要把原任务退回原执行人，不要替他编辑文件、代交、改派给自己或另开重复任务。
+
+先看 `status.review`，用 `snapshot({projectId, packId})` 核对 `reviewerId`、`assigneeId`、交付版本 `revision` 和验收标准。按相关共享规范复验。不能验收自己的成果。验收人是用户时留给用户处理。下例中 `B` 为验收人自己的成员 ID，`W` 为任务 ID。按实际验收结果二选一，`expectedRevision` 传本次检查的版本，版本变化后重新验收。
 
 ```text
-reviewPack {"packId":"W","actorId":"B","accept":false,"feedback":"攻击动作第 4 帧锚点偏移。请对齐待机基准并重做导入验证。"}
-reviewPack {"packId":"W","actorId":"B","accept":true,"feedback":"四组动作均已导入，复验通过。"}
+reviewPack {"packId":"W","actorId":"B","expectedRevision":1,"accept":false,"feedback":"导入后攻击动作第 4 帧锚点右移 3 像素。请对齐待机基准，重新导入并附逐帧对齐结果。"}
+reviewPack {"packId":"W","actorId":"B","expectedRevision":2,"accept":true,"feedback":"四组动作均已导入，复验通过。"}
 ```
 
-退回后原任务进入 `rework`。执行人读取意见，重新 `startPack` 并提交新版本。不要复制任务。反复返工仍无进展时，汇总分歧交给上级决策。只有验收通过才算 `done` 和 100%。
+1. 一次检查尽量合并问题，在 `feedback` 写清位置、实际表现和复验标准。退回后原任务进入 `rework`，保留交付内容、执行人和修改记录。不要先通过再修改。
+2. 查看返回的 `handoff`。核对 `packId`、`memberId` 和当前会话绑定。按 `status.dispatch` 和已有派工授权把要求发回原执行人的独立会话。MCP 不会自动发送消息。无名额或执行人忙时留待下轮，缺少会话时按 `sessions` 处理，不重复催促。
+3. 原执行人重新 `startPack`，修正后在同一个任务上 `submitPack`。验收人逐项复验新版，只有通过才算 `done` 和 100%。反复返工仍无进展时，汇总分歧交给上级决策。
 
 ## 分级汇报
 

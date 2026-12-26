@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS packs(
   assigneeId TEXT NOT NULL REFERENCES members(id), reviewerId TEXT REFERENCES members(id),
   dependsOn TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('todo','working','blocked','review','rework','done')),
   progress INTEGER NOT NULL CHECK(progress BETWEEN 0 AND 100),
-  output TEXT NOT NULL, feedback TEXT NOT NULL, revision INTEGER NOT NULL, updatedAt TEXT NOT NULL,
+  output TEXT NOT NULL, feedback TEXT NOT NULL, reworkFeedback TEXT NOT NULL DEFAULT '',
+  revision INTEGER NOT NULL, updatedAt TEXT NOT NULL,
   workload TEXT NOT NULL DEFAULT 'normal' CHECK(workload IN ('normal','heavy'))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS single_work ON packs(assigneeId) WHERE status='working';
@@ -69,9 +70,22 @@ CREATE TABLE IF NOT EXISTS events(
   text TEXT NOT NULL, createdAt TEXT NOT NULL, packId TEXT REFERENCES packs(id), memberId TEXT REFERENCES members(id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS event_project ON events(projectId);
+CREATE TABLE IF NOT EXISTS contextVersions(
+  revision INTEGER PRIMARY KEY, id TEXT NOT NULL, projectId TEXT NOT NULL REFERENCES projects(id),
+  departmentId TEXT REFERENCES departments(id), version INTEGER NOT NULL,
+  title TEXT NOT NULL, content TEXT NOT NULL, source TEXT NOT NULL,
+  archived INTEGER NOT NULL CHECK(archived IN (0,1)), actorId TEXT REFERENCES members(id),
+  updatedAt TEXT NOT NULL, UNIQUE(id,version)
+) STRICT;
+CREATE INDEX IF NOT EXISTS context_project ON contextVersions(projectId,revision);
+CREATE VIEW IF NOT EXISTS currentContext AS
+  SELECT * FROM contextVersions AS entry WHERE NOT EXISTS (
+    SELECT 1 FROM contextVersions AS newer WHERE newer.id=entry.id AND newer.version>entry.version
+  );
 `;
 
-const reads = new Set(['list', 'snapshot', 'getPack', 'inbox', 'getLimits']);
+const reads = new Set(['list', 'snapshot', 'getPack', 'inbox', 'getLimits', 'context']);
+const contextFields = 'id,projectId,departmentId,version,title,source,archived,actorId,updatedAt,revision';
 const labels = { projects: '项目', departments: '部门', members: '成员', packs: '任务', reports: '汇报' };
 const now = () => new Date().toISOString();
 // updatedAt also acts as the version checked before a queued authorization is used.
@@ -137,15 +151,17 @@ class Store {
       }
       db.exec('BEGIN IMMEDIATE;' + schema + limitsSchema);
       // A previous release stored no workload. Serialize this migration with all writers.
-      if (
-        !db
-          .prepare('PRAGMA table_info(packs)')
-          .all()
-          .some((column) => column.name === 'workload')
-      ) {
+      const columns = db
+        .prepare('PRAGMA table_info(packs)')
+        .all()
+        .map((c) => c.name);
+      if (!columns.includes('workload')) {
         db.exec(
           "ALTER TABLE packs ADD COLUMN workload TEXT NOT NULL DEFAULT 'normal' CHECK(workload IN ('normal','heavy'))",
         );
+      }
+      if (!columns.includes('reworkFeedback')) {
+        db.exec("ALTER TABLE packs ADD COLUMN reworkFeedback TEXT NOT NULL DEFAULT ''");
       }
       // The first fixed-limit schema defaulted to 1 and did not accept 0 (automatic).
       if (
@@ -271,6 +287,8 @@ class Store {
     return { ...limits, activeHeavy: row.activeHeavy };
   }
   #apply(op, a, actor) {
+    if (op === 'context') return this.#context(a, actor);
+    if (op === 'saveContext') return this.#saveContext(a, actor);
     if (op === 'getLimits') return this.#limits();
     if (op === 'setLimits') {
       check(!actor, '只有本机用户可以在「项目设置」中调整高负载任务上限');
@@ -304,6 +322,17 @@ class Store {
         events: executionOnly ? [] : select('events', 'DESC'),
       };
       if (a.includeLimits === true) snapshot.limits = this.#limits();
+      if (executionOnly || a.includeContext || a.contextIndex) {
+        const entries = this.#all(
+          'SELECT ' +
+            (a.contextIndex ? contextFields : '*') +
+            ' FROM currentContext WHERE projectId=? ' +
+            (executionOnly ? 'AND archived=0 ' : '') +
+            'ORDER BY revision DESC',
+          project.id,
+        );
+        if (!executionOnly || entries.length) snapshot.context = entries;
+      }
       return snapshot;
     }
     if (op === 'createProject' || op === 'createDepartment') {
@@ -419,6 +448,90 @@ class Store {
     }
     throw new Error('不支持的操作');
   }
+  #context(a, actor) {
+    const project = this.#project(a.projectId, actor, false);
+    const member = a.memberId ? this.#get('members', a.memberId, project.id) : null;
+    const dept = a.departmentId || member?.departmentId;
+    if (dept) this.#get('departments', dept, project.id);
+    check(!member?.departmentId || member.departmentId === dept, '成员与查询部门不匹配');
+    const query =
+      ' FROM currentContext WHERE projectId=?' + (dept ? ' AND (departmentId IS NULL OR departmentId=?)' : '');
+    const params = dept ? [project.id, dept] : [project.id];
+    const limit = num(a.limit ?? 20, '每页条数', 1, 100),
+      offset = num(a.offset ?? 0, '起始位置', 0, Number.MAX_SAFE_INTEGER);
+    if (a.contextId) {
+      check(!has(a, 'since') && !has(a, 'includeArchived'), '单条查询无需传 since 或 includeArchived');
+      const current = decode(this.#sql('SELECT *' + query + ' AND id=?').get(...params, a.contextId));
+      check(current, '未找到该范围内的上下文');
+      if (a.history) {
+        check(!has(a, 'version'), '查看历史目录时请省略 version');
+        return {
+          total: current.version,
+          offset,
+          items: this.#all(
+            'SELECT ' + contextFields + ' FROM contextVersions WHERE id=? ORDER BY version DESC LIMIT ? OFFSET ?',
+            current.id,
+            limit,
+            offset,
+          ),
+        };
+      }
+      if (!has(a, 'version')) return current;
+      const version = num(a.version, '版本', 1, current.version);
+      return decode(this.#sql('SELECT * FROM contextVersions WHERE id=? AND version=?').get(current.id, version));
+    }
+    check(!has(a, 'version') && !a.history, '查看版本时需要 contextId');
+    const revision = this.#sql('SELECT coalesce(max(revision),0) AS n' + query).get(...params).n;
+    const since = num(a.since ?? 0, '起始修订号', 0, Number.MAX_SAFE_INTEGER);
+    check(since <= revision, '修订号与当前范围不符，请省略 since 重新读取目录');
+    // Changes include archived entries so a client can remove superseded rules.
+    const filtered = query + ' AND revision>?' + (a.includeArchived || has(a, 'since') ? '' : ' AND archived=0');
+    const total = this.#sql('SELECT count(*) AS n' + filtered).get(...params, since).n;
+    const items = this.#all(
+      'SELECT ' + contextFields + filtered + ' ORDER BY revision DESC LIMIT ? OFFSET ?',
+      ...params,
+      since,
+      limit,
+      offset,
+    );
+    return { revision, total, offset, items };
+  }
+  #saveContext(a, actor) {
+    const project = this.#project(a.projectId, actor);
+    const prev = a.contextId ? this.#context({ projectId: project.id, contextId: a.contextId }, actor) : null;
+    const departmentId = prev ? prev.departmentId : a.departmentId || null;
+    if (departmentId) this.#get('departments', departmentId, project.id);
+    check(!actor || actor.id === project.leadId, '共享上下文由项目负责人发布，请将修改建议交给负责人');
+    check(!prev || !has(a, 'departmentId') || a.departmentId === departmentId, '已发布的上下文不能变更范围');
+    check(
+      prev ? a.expectedVersion === prev.version : !has(a, 'expectedVersion'),
+      prev ? '版本已变化或未提供版本号，请保留草稿，重新读取最新内容后合并' : '新建时无需提供版本号',
+    );
+    const entry = {
+      id: prev?.id || randomUUID(),
+      projectId: project.id,
+      departmentId,
+      version: (prev?.version || 0) + 1,
+      title: string(has(a, 'title') ? a.title : prev?.title, '标题', 100, true),
+      content: string(has(a, 'content') ? a.content : prev?.content, '正文', 6000, true),
+      source: string(has(a, 'source') ? a.source : prev?.source, '来源', 400),
+      archived: bool(a.archived ?? prev?.archived ?? false, '归档状态'),
+      actorId: actor?.id || null,
+      updatedAt: modified(prev?.updatedAt),
+    };
+    check(prev || !entry.archived, '不能直接创建已归档内容');
+    if (prev && ['title', 'content', 'source', 'archived'].every((k) => prev[k] === entry[k])) return prev;
+    check(
+      !this.#sql(
+        'SELECT 1 FROM currentContext WHERE projectId=? AND departmentId IS ? AND title=? COLLATE NOCASE AND id<>?',
+      ).get(project.id, departmentId, entry.title, entry.id),
+      '同一范围已有这个标题，请检查现有条目和归档',
+    );
+    this.#save('contextVersions', entry);
+    const action = !prev ? '发布' : entry.archived ? '归档' : prev.archived ? '恢复' : '更新';
+    this.#log(project.id, action + '共享上下文「' + entry.title + '」 · 第 ' + entry.version + ' 版');
+    return this.#context({ projectId: project.id, contextId: entry.id }, actor);
+  }
   #member(op, a, actor) {
     const create = op === 'createMember';
     const m = create
@@ -521,6 +634,7 @@ class Store {
           progress: 0,
           output: '',
           feedback: '',
+          reworkFeedback: '',
           revision: 0,
         }
       : this.#get('packs', a.packId);
@@ -529,6 +643,14 @@ class Store {
     check(['todo', 'rework', 'blocked'].includes(w.status), '进行中、待验收和已验收的任务不可编辑');
     if (!create) check(this.#manages(actor, this.#get('members', w.assigneeId, p.id)), '仅负责人可调整任务');
     const m = this.#get('members', create || has(a, 'assigneeId') ? a.assigneeId : w.assigneeId, p.id);
+    // An editable pack with a previous submission is a returned assignment,
+    // including when its author is temporarily blocked during corrections.
+    if (w.revision > 0 && w.assigneeId !== m.id) {
+      check(
+        !actor && m.id !== w.reviewerId,
+        '请将原任务退回原执行人修改，验收人不得接手。确需交接时由本机用户在桌面端另选执行人',
+      );
+    }
     check(this.#manages(actor, m), '仅负责人可分派本部门任务');
     if (create || has(a, 'reviewerId') || w.assigneeId !== m.id) {
       w.reviewerId = a.reviewerId ? this.#get('members', a.reviewerId, p.id).id : this.#boss(m);
@@ -560,6 +682,20 @@ class Store {
     let event;
     if (op === 'startPack') {
       check(['todo', 'rework', 'blocked'].includes(w.status), '只有待开始、待修改或受阻的任务可以开始');
+      // Recheck the exact active versions in the same transaction that claims the slot.
+      // A publication may have landed after the desktop runner prepared its prompt.
+      if (has(a, 'expectedContext')) {
+        const current = this.#all(
+          'SELECT revision FROM currentContext WHERE projectId=? AND archived=0 AND (departmentId IS NULL OR departmentId=?) ORDER BY revision DESC',
+          p.id,
+          m.departmentId,
+        );
+        check(
+          current.length === a.expectedContext.length &&
+            current.every((entry, i) => entry.revision === a.expectedContext[i]),
+          '共享上下文已变更，请核对最新内容后重新启动',
+        );
+      }
       for (const id of w.dependsOn) {
         const dep = this.#get('packs', id, p.id);
         check(dep.status === 'done', '前置任务「' + dep.title + '」尚未通过验收');
@@ -589,11 +725,18 @@ class Store {
         this.#sql('UPDATE officeLimits SET lastHeavyAt=? WHERE id=1').run(Date.now());
       }
       event = m.name + { todo: '开始执行', rework: '开始返工', blocked: '恢复执行' }[w.status] + title;
-      if (w.status === 'blocked') w.feedback = '';
+      if (w.status === 'blocked') {
+        w.feedback = w.reworkFeedback;
+        w.reworkFeedback = '';
+      }
       w.status = 'working';
       m.status = 'working';
     } else if (reviewing) {
       check(w.status === 'review', '只有待验收的任务可以验收');
+      check(
+        !has(a, 'expectedRevision') || a.expectedRevision === w.revision,
+        '交付版本已变化，请重新查看最新成果后再验收',
+      );
       const accept = bool(a.accept, '验收结果');
       w.feedback = string(a.feedback, '退回原因', 4000, !accept);
       w.status = accept ? 'done' : 'rework';
@@ -603,7 +746,7 @@ class Store {
         '第 ' +
         w.revision +
         ' 版' +
-        (accept ? '通过验收' : '退回修改') +
+        (accept ? '通过验收' : '退回给「' + m.name + '」修改') +
         (w.feedback ? ' · ' + w.feedback : '');
       const other = this.#sql(
         "SELECT status FROM packs WHERE assigneeId=? AND id<>? AND status IN ('working','review','blocked') ORDER BY status='working' DESC LIMIT 1",
@@ -616,6 +759,8 @@ class Store {
         const note = string(a.note, '进度备注');
         event = title + '进度 ' + w.progress + '%' + (note ? ' · ' + note : '');
       } else if (op === 'blockPack') {
+        // Keep the reviewer's instructions across a block/resume cycle.
+        w.reworkFeedback = w.feedback;
         w.feedback = string(a.reason, '受阻原因', 4000, true);
         w.status = 'blocked';
         m.status = 'waiting';
@@ -633,7 +778,19 @@ class Store {
     w.updatedAt = modified(w.updatedAt);
     this.#sql('UPDATE members SET status=? WHERE id=?').run(m.status, m.id);
     this.#log(p.id, event, who, w.id);
-    return this.#save('packs', w, true);
+    this.#save('packs', w, true);
+    if (reviewing && w.status === 'rework') {
+      return {
+        ...w,
+        handoff: {
+          packId: w.id,
+          memberId: m.id,
+          sessionId: m.sessionId,
+          next: '验收人不要代修。按 dispatch 将原任务和修改要求交回原执行人，待其提交新版后复验。',
+        },
+      };
+    }
+    return w;
   }
 }
 

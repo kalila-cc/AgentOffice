@@ -155,6 +155,49 @@ function fixture(t, execute, sessionId) {
   return { cwd, dataDir, store, runner, member, packId: pack.id, changes: () => changes, get };
 }
 
+test('托管任务仅附带适用的现行规范，相关规则改动后旧排队授权失效', async (t) => {
+  const { authorizationStamp } = require('../runner/queue.cjs');
+  let text;
+  const f = fixture(t, (job) => {
+    text = job.prompt;
+    job.onThread(randomUUID());
+    return completed;
+  });
+  const projectId = f.get().projectId;
+  const stamp = () =>
+    authorizationStamp(f.store.call('snapshot', { projectId, executionOnly: true }), f.packId, f.cwd);
+  const publish = (args) => f.store.call('saveContext', { projectId, ...args });
+  const before = stamp();
+  const other = f.store.call('createDepartment', { projectId, name: '校对' });
+  publish({ departmentId: other.id, title: '校对专用', content: '无关信息' });
+  assert.equal(stamp(), before);
+  const shared = publish({ title: '约定', content: '旧版内容' });
+  assert.notEqual(stamp(), before);
+  publish({ contextId: shared.id, content: '新版内容', expectedVersion: 1 });
+  publish({ departmentId: f.member.departmentId, title: '部门细则', content: '只给本组' });
+  const stale = publish({ title: '过期指导', content: '已停用' });
+  publish({ contextId: stale.id, expectedVersion: 1, archived: true });
+  await f.runner.run(f.packId, f.cwd);
+  assert.match(text, /新版内容/);
+  assert.match(text, /只给本组/);
+  assert.doesNotMatch(text, /无关信息|旧版内容|已停用/);
+});
+
+test('托管任务准备指令后规范变化，不按旧版启动或占用名额', async (t) => {
+  let starts = 0;
+  const f = fixture(t, () => starts++);
+  const projectId = f.get().projectId;
+  const original = f.store.call.bind(f.store);
+  f.store.call = (op, args) => {
+    if (op === 'startPack') original('saveContext', { projectId, title: '新约定', content: '等待确认' });
+    return original(op, args);
+  };
+  await assert.rejects(f.runner.run(f.packId, f.cwd), /共享上下文已变更/);
+  assert.equal(starts, 0);
+  assert.equal(f.get().status, 'todo');
+  assert.equal(original('snapshot', { projectId }).members.find((m) => m.id === f.member.id).status, 'idle');
+});
+
 test('single authorized work package reaches review, resumes its worker after rework, enforces folder identity', async (t) => {
   const id = randomUUID();
   const jobs = [];

@@ -5,7 +5,7 @@
 const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
 const instructions =
-  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿逐人或逐批重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 departments 和 dispatch，保存 cursor。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
+  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等重活先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -45,22 +45,53 @@ function add(name, description, properties, required, readOnly = false, destruct
 add('list', '列出本机项目，包括已归档的项目。', {}, [], true);
 add(
   'guide',
-  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、复用和绑定用 sessions，主管用 department，一线成员用 worker。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
+  '只读查阅 AI 协作指南。省略 topic 返回目录。项目负责人用 project，会话创建、复用和绑定用 sessions，主管用 department，一线成员用 worker，验收与返工用 review，共享规范用 context。按需查单章，只有明确需要全文时才用 all。无需项目或成员 ID。',
   { topic: choice(...topics) },
   [],
   true,
 );
 const scope = { projectId: id, memberId: id, departmentId: id, limit: int(1, 100) };
+const version = int(1, Number.MAX_SAFE_INTEGER);
+add(
+  'context',
+  '读取共享上下文。带 memberId 获取项目和本部门的目录，传 contextId 读正文。since 传上次目录的 revision 查变动（含归档）。history 查看单条版本目录，version 读取指定版本。',
+  {
+    ...scope,
+    ...pagination,
+    contextId: id,
+    history: bool,
+    version,
+    since: int(0, Number.MAX_SAFE_INTEGER),
+    includeArchived: bool,
+  },
+  ['projectId'],
+  true,
+);
+add(
+  'saveContext',
+  '仅项目负责人发布共享上下文。新建传 title、content，可填来源 source 和限定 departmentId。更新、归档或恢复须带 contextId 和上次读到的 expectedVersion，冲突时先合并。来源仅为文字，不读取本地文件。',
+  {
+    projectId: id,
+    departmentId: id,
+    contextId: id,
+    expectedVersion: version,
+    title: { type: 'string', minLength: 1, maxLength: 100 },
+    content: { type: 'string', minLength: 1, maxLength: 6000 },
+    source: { type: 'string', maxLength: 400 },
+    archived: bool,
+  },
+  ['projectId', 'actorId'],
+);
 add(
   'status',
-  '按 memberId 查询进度、直属汇报、待验收项和剩余名额。负责人看 departments 了解各部门一线人数，看 dispatch 选择本批可调度成员，含休眠成员。ready 是全部候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条。保存 cursor。',
+  '按 memberId 查询进度、共享上下文目录、直属汇报、待验收项和剩余名额。看 departments 了解一线人数，看 dispatch 选择本批成员，含休眠成员。ready 是全部候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条。保存 cursor。',
   scope,
   ['projectId'],
   true,
 );
 add(
   'changes',
-  '传入上次 status 或 changes 返回的 cursor，保持查询范围不变。按记录顺序读取新事件，默认 20 条。hasMore 为真时继续翻页，出现 refresh 时重新调用 status。无变化则结束本轮，不轮询。',
+  '传入上次 status 或 changes 返回的 cursor，保持查询范围不变。按记录顺序读取新事件，默认 20 条。hasMore 为真时继续翻页，出现 refresh 时重读 status。即使 events 为空也检查 context，有变动时按 since 查询。无变化则结束本轮，不轮询。',
   { ...scope, cursor: id },
   ['projectId', 'cursor'],
   true,
@@ -132,33 +163,40 @@ add(
   false,
   false,
 );
-add('updatePack', '修改任务内容、分工、依赖或负载等级。省略 workload 时保留原值。', { packId: id, ...pack }, [
-  'packId',
-]);
+add(
+  'updatePack',
+  '修改任务内容、分工、依赖或负载等级。返工沿用原执行人，不得改派。省略 workload 时保留原值。',
+  { packId: id, ...pack },
+  ['packId', 'actorId'],
+);
 add(
   'startPack',
   '申请开工、修改或恢复受阻任务。重活先标记 heavy。MCP 遇到短暂负载观察期会在本次请求内等待，最多两轮。仅成功后执行。失败则结束本轮，等负责人重新调度，不轮询。此调用不启动模型。',
   { packId: id },
-  ['packId'],
+  ['packId', 'actorId'],
 );
 add(
   'progressPack',
   '记录 0–99 的完成百分比，不会自动向上级汇报。',
   { packId: id, progress: int(0, 99), note: text },
-  ['packId', 'progress'],
+  ['packId', 'actorId', 'progress'],
 );
-add('blockPack', '记录任务受阻的原因，释放执行名额。', { packId: id, reason: text }, ['packId', 'reason']);
+add('blockPack', '记录任务受阻的原因，释放执行名额。', { packId: id, reason: text }, [
+  'packId',
+  'actorId',
+  'reason',
+]);
 add(
   'submitPack',
   '提交成果位置及交付说明，转为待验收。',
   { packId: id, output: { type: 'string', maxLength: 60000 } },
-  ['packId', 'output'],
+  ['packId', 'actorId', 'output'],
 );
 add(
   'reviewPack',
-  '通过验收或将原任务退回给执行人修改。退回必须提供修改意见 feedback。',
-  { packId: id, accept: bool, feedback: text },
-  ['packId', 'accept'],
+  '指定验收人核对 expectedRevision 后验收。发现问题必须传 accept=false 和 feedback，列出问题及复验标准。按 handoff 交回原执行人，等待新版，不代修、不另建任务。',
+  { packId: id, accept: bool, feedback: text, expectedRevision: version },
+  ['packId', 'actorId', 'accept'],
 );
 add(
   'report',

@@ -81,6 +81,49 @@ test('部门人数独立于开工上限，调度按人去重、优先已绑定�
   assert.equal(status(b.leadId).ready.total, 0);
 });
 
+test('两级验收均退回原执行人，排队优先返工，受阻后保留修改要求', (t) => {
+  const { p, a, m, n, write, assign, status, diff, start, submit } = team(t);
+  for (const [reviewer, owner] of [
+    [a.leadId, m.id],
+    [p.leadId, a.leadId],
+  ]) {
+    const regular = assign({ id: owner }, '其他计划');
+    const job = assign({ id: owner }, '检查交付');
+    const packId = job.id;
+    start(job);
+    submit(job);
+    assert.match(status(reviewer).review.onFailure, /不代修/);
+    const before = status(owner);
+    start(regular);
+    const returned = write('reviewPack', { packId, actorId: reviewer, accept: false, feedback: '补齐验收数据' });
+    assert.equal(returned.assigneeId, owner);
+    assert.equal(returned.reviewerId, reviewer);
+    assert.ok(
+      diff(before.cursor, owner).events.some((e) => e.packId === packId && e.text.includes('补齐验收数据')),
+    );
+    assert.ok(!status(reviewer).dispatch.some((d) => d.packId === packId));
+    submit(regular);
+    assign({ id: owner }, '下一项任务');
+    const batch = status(reviewer).dispatch.find((d) => d.memberId === owner);
+    assert.equal(batch.packId, packId);
+    assert.equal(batch.reason, 'rework');
+    assert.throws(() => write('updatePack', { packId, actorId: reviewer, assigneeId: reviewer }), /原执行人/);
+    assert.throws(() => write('updatePack', { packId, assigneeId: reviewer }), /原执行人/);
+    assert.throws(() => write('startPack', { packId, actorId: reviewer }), /仅执行人/);
+    start(job);
+    const blocked = write('blockPack', { packId, actorId: owner, reason: '缺少测试环境' });
+    assert.equal(blocked.reworkFeedback, '补齐验收数据');
+    assert.equal(blocked.feedback, '缺少测试环境');
+    assert.throws(() => write('updatePack', { packId, actorId: p.leadId, assigneeId: n.id }), /原执行人/);
+    assert.equal(write('startPack', { packId, actorId: owner }).feedback, '补齐验收数据');
+    submit(job);
+    const done = write('reviewPack', { packId, actorId: reviewer, accept: true, expectedRevision: 2 });
+    assert.equal(done.status, 'done');
+    assert.equal(done.assigneeId, owner);
+    assert.equal(done.reworkFeedback, '');
+  }
+});
+
 test('负载恢复无需写项目事件，下次 changes 提示调度一次，避免重复通知', (t) => {
   const { db, a, b, m, n, assign, status, diff } = team(t);
   let held = true;

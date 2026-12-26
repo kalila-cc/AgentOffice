@@ -4,7 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 
-const changed = '任务、成员或授权范围已变更，请重新确认。';
+const changed = '任务、成员、共享上下文或授权范围已变更，请重新确认。';
+function applicableContext(snapshot, member) {
+  return (snapshot.context || []).filter(
+    (row) => !row.archived && (!row.departmentId || row.departmentId === member.departmentId),
+  );
+}
 
 // This fingerprint stays in memory. It binds the grant to the actual folder,
 // including the directory identity (not just its name), and the execution
@@ -42,7 +47,8 @@ function authorizationStamp(snapshot, packId, cwd) {
   const { maxActive, ...scope } = project;
   const department = departments.find((d) => d.id === member.departmentId);
   const reviewer = identity(pack.reviewerId);
-  const content = { location, scope, pack, member, department, reviewer, dependencies };
+  const context = applicableContext(snapshot, member).map(({ id, version }) => [id, version]);
+  const content = { location, scope, pack, member, department, reviewer, dependencies, context };
   return createHash('sha256').update(JSON.stringify(content)).digest('hex');
 }
 
@@ -199,4 +205,4 @@ function createQueue({ store, runner, onChange = () => {} }) {
   return { enqueue, tick, list, cancel, close };
 }
 
-module.exports = { createQueue, authorizationStamp };
+module.exports = { createQueue, authorizationStamp, applicableContext };

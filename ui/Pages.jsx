@@ -1,4 +1,5 @@
 import { Panorama } from './Art';
+import SharedContext from './SharedContext';
 import React, { useState } from 'react';
 import {
   ArrowClockwise,
@@ -280,7 +281,7 @@ function PackTable({ review }) {
                 ? '项目已归档，恢复后可添加任务。'
                 : '点击「新建任务」，写清交付内容、执行人和验收标准。'
               : waitingForReview
-                ? '成员提交成果后，你可以在这里验收或退回修改。'
+                ? '成员提交成果后，在这里验收。有问题就退回原执行人修改。'
                 : '试试其他关键词、任务状态或执行人。'
           }
         />
@@ -701,7 +702,7 @@ function TeamSetup() {
   const prompt =
     '请使用 agentoffice ' +
     scope +
-    '。读 project 和 sessions 指南，按项目负责人、部门主管和一线成员三级分工。请直接为本项目现有及后续新增的主管和一线成员各创建一个独立的侧栏 Codex 会话，复用已有会话，绑定真实 ID 并核对，不用子代理。在本项目内请直接向这些会话发送必要的派工、恢复、验收和返工消息，无需逐人或逐批再次确认。保留在途工作和已有成果，按 dispatch 分批开工，遵守并发上限。';
+    '。读 project 和 sessions 指南，由项目负责人决定共享哪些规范，成员开工前按需查 context。按项目负责人、部门主管和一线成员三级分工。请直接为本项目现有及后续新增的主管和一线成员各创建一个独立的侧栏 Codex 会话，复用已有会话，绑定真实 ID 并核对，不用子代理。在本项目内请直接向这些会话发送必要的派工、恢复、验收和返工消息，无需逐人或逐批再次确认。保留在途工作和已有成果，按 dispatch 分批开工，遵守并发上限。验收不通过时，上级用 reviewPack 将原任务退回原执行人，写清问题和复验标准，不代修。';
   const bound = data.members.filter((m) => m.sessionId).length;
   return (
     <div className="live-panel team-panel">
@@ -917,6 +918,7 @@ function Settings() {
 }
 export default function Pages() {
   const { page } = useDesk();
+  if (page === 'context') return <SharedContext />;
   return (
     <div className="page-scroll appear">
       <div className={['log', 'reports'].includes(page) ? 'max-w-[980px] mx-auto' : 'max-w-[1440px] mx-auto'}>

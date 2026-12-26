@@ -43,6 +43,7 @@ async function registration(apply) {
 const base = path.dirname(defaultDbPath()),
   exampleFile = path.join(base, 'example.sqlite');
 const allow = new Set([
+  'saveContext',
   'createProject',
   'updateProject',
   'createDepartment',
@@ -85,6 +86,7 @@ function load(projectId) {
       : projects.find((p) => p.id === projectId)?.id || projects.find((p) => !p.archived)?.id || 'example';
   const store = id === 'example' ? demo() : db;
   const snap = store.call('snapshot', {
+    includeContext: true,
     projectId: id === 'example' ? store.call('list')[0].id : id,
     includeLimits: true,
   });
@@ -107,6 +109,7 @@ async function handle(action, arg) {
     return true;
   }
   if (action === 'load') return load(arg.projectId);
+  if (action === 'context') return (arg.demo ? demo() : db).call('context', arg.params);
   if (action === 'previewStatus') {
     return require('./bridge/tools.cjs').invoke(arg.demo ? demo() : db, 'status', arg.params);
   }
@@ -168,7 +171,7 @@ async function handle(action, arg) {
       cancelId: 0,
       message: pack.title,
       detail:
-        'Codex 会使用当前登录的账号，在下方文件夹中读取和修改文件，可能消耗额度。请核对任务内容和文件夹。确认后，任务会在条件满足时自动执行一次。排队期间可以取消。\n\n' +
+        'Codex 会使用当前登录的账号，在下方文件夹中读取和修改文件，可能消耗额度。请核对任务内容、适用的共享上下文和文件夹。确认后，任务会在条件满足时自动执行一次。排队期间可以取消。\n\n' +
         cwd +
         '\n\n' +
         (pack.description || '') +

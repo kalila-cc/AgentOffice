@@ -1,0 +1,219 @@
+.context-page {
+  min-height: 0;
+  flex: 1;
+  padding: clamp(14px, 2vw, 28px);
+}
+.context-workspace {
+  display: grid;
+  grid-template-columns: clamp(268px, 27%, 346px) minmax(0, 1fr);
+  max-width: 1320px;
+  margin: auto;
+  height: 100%;
+  grid-template-rows: minmax(0, 1fr);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: var(--shadow);
+}
+.context-catalog,
+.context-reader {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.context-catalog {
+  background: var(--frame);
+  border-right: 1px solid var(--line);
+}
+.context-filter {
+  padding: 18px 16px 0;
+  display: grid;
+  gap: 10px;
+}
+.context-filter label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--edge);
+  background: var(--field);
+  border-radius: 8px;
+  color: var(--mute);
+  padding: 0 10px;
+}
+.context-filter label:focus-within {
+  border-color: var(--accent);
+}
+.context-filter input {
+  width: 100%;
+  height: 36px;
+  background: transparent;
+  outline: none;
+  border: 0;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+}
+.context-filter label svg {
+  font-size: 17px;
+  flex: none;
+}
+.context-filter .select {
+  width: 100%;
+}
+.context-tabs {
+  display: flex;
+  gap: 20px;
+  border-bottom: 1px solid var(--line);
+}
+.context-tabs button {
+  padding: 9px 1px 11px;
+  font-size: 13px;
+  color: var(--mute);
+  border-bottom: 2px solid transparent;
+}
+.context-tabs button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.context-tabs span {
+  font-variant-numeric: tabular-nums;
+  margin-left: 3px;
+}
+.context-list {
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+}
+.context-list button {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  gap: 10px;
+  text-align: left;
+  padding: 13px 11px;
+  border-radius: 9px;
+  margin-bottom: 3px;
+}
+.context-list button:hover {
+  background: var(--front);
+}
+.context-list button[aria-current] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.context-list svg {
+  margin-top: 1px;
+  font-size: 19px;
+  flex: none;
+}
+.context-list button div {
+  min-width: 0;
+}
+.context-list b,
+.context-list span {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.context-list span {
+  font-size: 12px;
+  color: var(--mute);
+  margin-top: 4px;
+}
+.context-no-match {
+  padding: 26px 8px;
+  text-align: center;
+  color: var(--mute);
+  font-size: 13px;
+}
+.context-reader {
+  padding: 0 clamp(22px, 3vw, 48px);
+}
+.context-tools,
+.context-actions,
+.context-meta {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  color: var(--mute);
+  font-size: 13px;
+}
+.context-tools,
+.context-actions {
+  min-height: 72px;
+  border-bottom: 1px solid var(--line);
+}
+.context-tools .select {
+  max-width: 180px;
+}
+.context-scope {
+  border-radius: 5px;
+  background: var(--tint);
+  color: var(--accent);
+  padding: 4px 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.context-document {
+  overflow: auto;
+  flex: 1;
+  padding: 26px 10px 26px 0;
+  overflow-wrap: anywhere;
+}
+.context-document h2 {
+  font-size: 23px;
+  line-height: 1.45;
+  font-weight: 650;
+  margin-bottom: 6px;
+}
+.context-text {
+  margin-top: 22px;
+  color: var(--body);
+  white-space: pre-wrap;
+  font-size: 15px;
+  line-height: 1.95;
+}
+.context-source {
+  display: flex;
+  gap: 16px;
+  margin-top: 32px;
+  color: var(--mute);
+  font-size: 13px;
+}
+.context-source b {
+  flex: none;
+  font-weight: 500;
+}
+.context-actions {
+  border-top: 1px solid var(--line);
+  border-bottom: none;
+}
+.context-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  text-align: center;
+  padding: 24px;
+}
+.context-empty svg {
+  color: var(--accent);
+  font-size: 46px;
+  margin-bottom: 18px;
+}
+.context-empty h2 {
+  font-size: 20px;
+  font-weight: 600;
+}
+.context-empty p {
+  font-size: 14px;
+  line-height: 1.85;
+  max-width: 370px;
+  margin-top: 10px;
+  color: var(--mute);
+}

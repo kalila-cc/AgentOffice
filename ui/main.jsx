@@ -27,6 +27,7 @@ function App() {
     [modal, setModal] = useState(null),
     [toast, setToast] = useState(null),
     [selected, select] = useState(''),
+    [contextId, setContextId] = useState(''),
     [theme, setTheme] = useState(() => (localStorage.getItem('office-theme') === 'light' ? 'light' : 'dark')),
     [finding, find] = useState(false),
     [cfg, setCfg] = useState({}),
@@ -175,6 +176,8 @@ function App() {
     go,
     member,
     select,
+    contextId,
+    setContextId,
     modal,
     open,
     close,
@@ -217,6 +220,7 @@ function App() {
       );
     if (page === 'packs') return <Add onClick={() => open('pack')}>新建任务</Add>;
     if (page === 'reports') return <Add onClick={() => open('report')}>提交汇报</Add>;
+    if (page === 'context') return <Add onClick={() => open('context')}>新建条目</Add>;
   };
   return (
     <Context.Provider value={ctx}>
@@ -266,6 +270,7 @@ function App() {
               {item('packs')}
               {item('review', reviews)}
               {item('reports', unread)}
+              {item('context')}
               {item('log')}
             </div>
             <div className="bottomnav">

@@ -182,7 +182,9 @@ function buildStatus(raw, view, limit) {
   const chosen = new Set();
   let heavy = false;
   const candidates = ready.toSorted(
-    (a, b) => Number(!!byId.get(b.assigneeId).sessionId) - Number(!!byId.get(a.assigneeId).sessionId),
+    (a, b) =>
+      Number(!!byId.get(b.assigneeId).sessionId) - Number(!!byId.get(a.assigneeId).sessionId) ||
+      Number(b.status === 'rework') - Number(a.status === 'rework'),
   );
   for (const row of candidates) {
     if (dispatch.length >= Math.min(limit, capacity.available)) break;
@@ -194,6 +196,7 @@ function buildStatus(raw, view, limit) {
       packId: row.id,
       memberId: m.id,
       memberStatus: m.status,
+      ...(row.status === 'rework' ? { reason: 'rework' } : {}),
       hasSession: Boolean(m.sessionId),
       workload: row.workload,
     });
@@ -225,7 +228,12 @@ function buildStatus(raw, view, limit) {
     working: page(working, limit),
     blocked: page(blocked, limit),
     unmet: page(unmet, limit),
-    review: page(review, limit),
+    review: {
+      ...page(review, limit),
+      ...(review.some((r) => r.forScope)
+        ? { onFailure: '仅指定验收人用 reviewPack 退回原执行人，写明问题和复验标准，不代修、不另开任务。' }
+        : {}),
+    },
     ready: page(ready, limit),
     dispatch,
     held: page(held, limit),
@@ -240,7 +248,7 @@ function buildStatus(raw, view, limit) {
 // A UUID identifies an exact position even if several writes share a timestamp.
 // Include a non-secret scope tag to detect accidental reuse across filters.
 function decisionView(store, args) {
-  const raw = store.call('snapshot', { projectId: args.projectId, includeLimits: true });
+  const raw = store.call('snapshot', { projectId: args.projectId, includeLimits: true, contextIndex: true });
   const view = select(raw, args);
   const { scope, staffIds, related, deps } = view;
   const signature = tag([scope.type, scope.projectId, scope.departmentId, scope.memberId]);
@@ -250,9 +258,26 @@ function decisionView(store, args) {
   const heavyHeld =
     raw.limits.activeHeavy >= raw.limits.maxHeavy &&
     view.own.some((p) => p.workload === 'heavy' && ['todo', 'rework'].includes(p.status));
-  const cursorFor = (id) => ['v1', signature, shape + (heavyHeld ? '~held' : ''), id || 'start'].join('.');
+  // A worker receives project-wide notes and notes for the worker's own department
+  // even if no task or report addressed to that worker has changed.
+  const notes = (raw.context || []).filter(
+    (n) => !scope.departmentId || !n.departmentId || n.departmentId === scope.departmentId,
+  );
+  const revision = notes[0]?.revision || 0;
+  const marker = shape + (revision ? '~c' + revision : '') + (heavyHeld ? '~held' : '');
+  const cursorFor = (id) => ['v1', signature, marker, id || 'start'].join('.');
   const newest = raw.events[0]?.id;
-  if (!args.cursor) return { ...buildStatus(raw, view, args.limit ?? 8), cursor: cursorFor(newest) };
+  if (!args.cursor) {
+    const limit = args.limit ?? 8;
+    const index = notes
+      .filter((n) => !n.archived)
+      .map(({ id, title, version, departmentId }) => ({ id, title, version, departmentId }));
+    return {
+      ...buildStatus(raw, view, limit),
+      context: { revision, ...page(index, limit) },
+      cursor: cursorFor(newest),
+    };
+  }
   const [version, filter, previous, after, ...extra] = args.cursor.split('.');
   if (extra.length || !previous || !after || version !== 'v1' || signature !== filter) {
     throw Error('游标无效或查询范围已改变，请重新调用 status');
@@ -263,7 +288,12 @@ function decisionView(store, args) {
   const result = { events: [], cursor: cursorFor(newest) };
   // Reassignment or a transfer can move past events out of scope. Signal
   // that a fresh snapshot is needed even when there is no visible new event.
-  if (shape !== previous.replace(/~held$/, '')) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status';
+  const [prevShape, seq] = previous.replace(/~held$/, '').split('~c');
+  const since = Number(seq || 0);
+  if (!Number.isSafeInteger(since) || since < 0 || since > revision)
+    throw Error('上下文游标无效，请重新调用 status');
+  if (since !== revision) result.context = { since, revision };
+  if (shape !== prevShape) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status';
   else if (
     previous.endsWith('~held') &&
     !heavyHeld &&
