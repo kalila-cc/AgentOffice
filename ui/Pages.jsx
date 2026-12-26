@@ -608,92 +608,84 @@ function LiveStatus() {
 }
 function ConnectionSetup() {
   const { cfg, copy } = useDesk();
-  const [link, linkState] = useState('');
+  const [link, setLink] = useState({ state: 'checking' });
+  const { state, message } = link;
+  const ready = state === 'registered';
+  const busy = state === 'checking' || state === 'saving';
+  const apply = state === 'missing' || state === 'needsCwd';
+  const warning = state === 'blocked' || state === 'error';
+  async function check(save = false) {
+    setLink({ state: save ? 'saving' : 'checking' });
+    try {
+      setLink(await window.office.call(save ? 'setup' : 'registration'));
+    } catch {
+      setLink({ state: 'error', message: '检查未完成，请稍后重试。' });
+    }
+  }
   React.useEffect(() => {
-    window.office
-      .call('registration')
-      .then(linkState)
-      .catch(() => linkState('unknown'));
+    check();
   }, []);
-  const cmd =
-    cfg.bridge &&
-    "codex.exe mcp add agentoffice -- (Get-Command node.exe).Source --no-warnings '" +
-      cfg.bridge.replaceAll("'", "''") +
-      "'";
-  const cwdLine = cfg.bridgeDir && 'cwd = ' + JSON.stringify(cfg.bridgeDir.replaceAll('\\', '/'));
-  const nodeRange = 'Node.js 22.x（至少 22.16.0）或 24 及以上版本';
-  const setup = [
-    '请将本机的 AgentOffice 接入当前用户的 Codex。只处理名为 agentoffice 的 MCP 服务，不修改项目，也不启动任务。',
-    '1. 用 PowerShell 运行 codex.exe mcp get agentoffice --json，检查启用状态、脚本路径和 transport.cwd。查不到时用 codex.exe mcp list --json 确认。找不到 codex.exe 时改用本机的 Codex CLI。若已停用、脚本路径不同或状态不明，请停止并说明原因，不要覆盖配置。',
-    `2. 仅在确认未注册时，检查脚本和 ${nodeRange}，再执行下方命令。已注册且脚本一致时跳到第 3 步。`,
-    cmd,
-    '3. 新旧注册都要固定启动目录。检查用户的 config.toml（优先使用 CODEX_HOME，默认 ~/.codex）。在 [mcp_servers.agentoffice] 下将 cwd 设为下方 mcp.cjs 所在的绝对目录，避免依赖会话目录。缺失就补上，错误就只改此项，正确则保持不变。保留其他配置，不重复添加。',
-    cwdLine,
-    '4. 再用 codex.exe mcp get agentoffice --json 确认脚本和 transport.cwd 均正确。在当前会话原生调用 agentoffice 的 list 做只读验证，空列表也算成功。不能用命令行或脚本直连代替。若工具尚未加载，请说明验证未完成，提醒我完全退出并重开 Codex，在原会话重试。',
-  ].join('\n');
+  const verify =
+    '请在当前会话原生调用 agentoffice 的 list，只读验证连接。若未加载，提醒我完全退出并重开 Codex 后重试。';
+  const prompt = ready
+    ? verify
+    : cfg.setup &&
+      "请用 PowerShell 运行 node.exe --no-warnings '" +
+        cfg.setup.replaceAll("'", "''") +
+        "' --apply，成功后" +
+        verify;
+  const kind = ready ? '验证' : '接入';
   return (
     <div className="setup-panel">
       <div className="flex flex-wrap gap-3 items-center justify-between">
         <h2>
           <PlugsConnected />
           本机连接（MCP）
-          {link === 'registered' && (
-            <span className="status s-done">
-              <CheckCircle />
-              已注册
-            </span>
-          )}
-          {!link && <span className="status">正在检查…</span>}
+          <span role="status" className={'status' + (ready ? ' s-done' : '')}>
+            {ready && <CheckCircle />}
+            {
+              {
+                checking: '正在检查…',
+                saving: '正在配置…',
+                registered: '已注册',
+                missing: '未注册',
+                needsCwd: '需要修复',
+                blocked: '需确认',
+                error: '检查未完成',
+              }[state]
+            }
+          </span>
         </h2>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={!cmd || !cwdLine}
-          onClick={() => copy(setup, '已复制接入提示词，请粘贴到本机的 Codex 会话')}
-        >
-          <Copy weight="bold" aria-hidden="true" />
-          复制接入提示词
-        </button>
-      </div>
-      <p>
-        把提示词粘贴到本机的 Codex 会话。Codex 会检查注册信息、固定启动目录并验证连接。
-        <br />
-        接入后，Codex 可读写所有非示例项目。成员 ID 不限制访问范围，请只使用可信的会话。
-      </p>
-      {link === 'other' && (
-        <p className="note warn">已有同名服务，但路径不同或服务已停用。请核对配置，避免重复注册。</p>
-      )}
-      {link === 'needsCwd' && (
-        <p className="note warn">已注册，启动目录需要更新。请将接入提示词发给 Codex 修复，无需重新注册。</p>
-      )}
-      {link === 'unknown' && (
-        <p className="note warn">未能确认注册状态。请检查 Codex 命令行工具和 Node.js。支持 {nodeRange}。</p>
-      )}
-      {cmd && cwdLine && (
-        <details>
-          <summary>预览接入提示词</summary>
-          <div className="codeblock longtext">{setup}</div>
-        </details>
-      )}
-      {cmd && cwdLine && (link === 'unknown' || link === 'needsCwd') && (
-        <details>
-          <summary>{link === 'needsCwd' ? '手动修复启动目录' : '手动注册并设置启动目录'}</summary>
-          {link === 'unknown' && (
-            <>
-              <p>
-                在 PowerShell 中用 codex.exe mcp get agentoffice --json 检查配置。仅在确认未注册时执行以下命令。
-              </p>
-              <CodeSnippet text={cmd} />
-            </>
+        <div className="actions">
+          {!busy && state !== 'blocked' && (
+            <button
+              type="button"
+              className={'btn' + (ready ? ' primary' : '')}
+              disabled={!prompt}
+              onClick={() => copy(prompt, '已复制' + kind + '提示词，请粘贴到本机的 Codex 会话')}
+            >
+              <Copy weight="bold" aria-hidden="true" />
+              复制{kind}提示词
+            </button>
           )}
-          <p>
-            确认服务已启用且脚本路径一致后，在用户配置文件（默认 ~/.codex/config.toml）的 [mcp_servers.agentoffice]
-            下添加或更新这一行。已设置 CODEX_HOME 时请使用该目录下的 config.toml。
-          </p>
-          <CodeSnippet text={cwdLine} />
-          <p>
-            用 codex.exe mcp get agentoffice --json 核对 transport.cwd，再让原会话直接调用 agentoffice 的 list。
-          </p>
+          <button
+            type="button"
+            className={'btn' + (apply ? ' primary' : '')}
+            disabled={busy}
+            onClick={() => check(apply)}
+          >
+            {apply ? <PlugsConnected aria-hidden="true" /> : <ArrowClockwise aria-hidden="true" />}
+            {apply ? (state === 'missing' ? '一键接入' : '修复接入') : '重新检查'}
+          </button>
+        </div>
+      </div>
+      {message && <p className={warning ? 'note warn' : ''}>{message}</p>}
+      {ready && <p>把验证提示词发到要使用的会话。若找不到工具，请完全退出并重开 Codex，再回到原会话验证。</p>}
+      <p>接入后，Codex 可读写所有非示例项目。成员 ID 不限制访问范围，请只使用可信的会话。</p>
+      {!busy && state !== 'blocked' && prompt && (
+        <details>
+          <summary>预览{kind}提示词</summary>
+          <div className="codeblock longtext">{prompt}</div>
         </details>
       )}
     </div>
@@ -711,7 +703,6 @@ function Bridge() {
       <ConnectionSetup />
       <LiveStatus />
       <h3>{data.demo ? '接入后，让 Codex 创建项目' : '接入后，让 Codex 查询当前项目'}</h3>
-      <p>如果会话找不到工具，请完全退出并重开 Codex。移动应用后，请同时更新脚本路径和启动目录。</p>
       <CodeSnippet text={prompt} />
       <h3>两种协作方式</h3>
       <p>

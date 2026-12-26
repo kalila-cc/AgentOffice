@@ -4,7 +4,9 @@ const fs = require('node:fs'),
 const { _electron: electron } = require('playwright-core');
 const root = path.resolve(__dirname, '..');
 const db = path.join(root, 'work', 'ui-e2e-' + Date.now(), 'office.sqlite');
-fs.mkdirSync(path.dirname(db), { recursive: true });
+// A desktop test must never read or change the developer's own servers.
+const codexHome = path.join(path.dirname(db), 'codex');
+fs.mkdirSync(codexHome, { recursive: true });
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 // A centered flex box can still paint Chinese glyphs above the icon's center.
 async function verifyHeaderInk(app, button) {
@@ -74,26 +76,25 @@ async function verifySetupPrompt(app, p) {
   });
   try {
     const setup = p.locator('.setup-panel');
-    const copy = setup.getByRole('button', { name: '复制接入提示词', exact: true });
-    await copy.click();
-    await p.locator('.toast').getByText('已复制接入提示词', { exact: false }).waitFor();
+    const ready = await setup.getByText('已注册', { exact: true }).isVisible();
+    const label = ready ? '验证提示词' : '接入提示词';
+    await setup.getByRole('button', { name: '复制' + label, exact: true }).click();
+    await p
+      .locator('.toast')
+      .getByText('已复制' + label, { exact: false })
+      .waitFor();
     const copied = await capture.evaluate((c) => c.read());
-    const toggle = setup.getByText('预览接入提示词', { exact: true });
+    const toggle = setup.getByText('预览' + label, { exact: true });
     await toggle.click();
     assert.equal(copied, await setup.locator('.longtext').innerText());
-    const bridge = path.join(await app.evaluate(({ app }) => app.getAppPath()), 'bridge', 'mcp.cjs');
-    assert.ok(copied.includes("'" + bridge.replaceAll("'", "''") + "'"));
-    const cwd = copied.match(/^cwd = (.+)$/gm);
-    assert.equal(cwd?.length, 1, 'The prompt must provide one cwd line for both new and existing registrations');
-    const directory = JSON.parse(cwd[0].slice('cwd = '.length));
-    assert.ok(path.isAbsolute(directory));
-    assert.equal(path.normalize(directory), path.dirname(bridge));
-    assert.match(copied, /\[mcp_servers\.agentoffice\].*cwd = .*transport\.cwd.*原生调用.*list/s);
-    const manual = setup.locator('details').nth(1);
-    if (await manual.count()) assert.equal(await manual.locator('code').last().textContent(), cwd[0]);
-    assert.match(copied, /mcp get agentoffice.*仅在确认未注册.*mcp add agentoffice.*list.*只读/s);
-    assert.match(copied, /22\.16\.0.*24 及以上版本/s);
-    assert.doesNotMatch(copied, /mcp remove|createProject|undefined|浮岛物语/);
+    if (ready) assert.doesNotMatch(copied, /setup\.cjs|--apply/);
+    else {
+      const file = path.join(await app.evaluate(({ app }) => app.getAppPath()), 'bridge', 'setup.cjs');
+      assert.ok(fs.existsSync(file));
+      assert.ok(copied.includes("'" + file.replaceAll("'", "''") + "' --apply"));
+    }
+    assert.match(copied, /当前会话原生调用.*agentoffice.*list.*只读.*重开/);
+    assert.doesNotMatch(copied, /\n|mcp (add|remove)|config\.toml|createProject|undefined|浮岛物语/);
     assert.ok(await setup.evaluate((el) => el.scrollWidth <= el.clientWidth));
     await toggle.click();
   } finally {
@@ -158,8 +159,25 @@ async function verifyControlRows(app, p) {
       await verifyHeaderSwitch(app, p, '任务', ['新建任务']);
       await changePage('接入 Codex');
       await p.locator('.live-summary').waitFor();
-      await p.locator('.setup-panel').getByText('正在检查…').waitFor({ state: 'hidden', timeout: 6000 });
+      await p.locator('.setup-panel').getByText('正在检查…').waitFor({ state: 'hidden', timeout: 15000 });
       if (next === '浅色') await verifySetupPrompt(app, p);
+      if (process.env.AGENTOFFICE_TEST_SETUP === '1' && w === 1510 && next === '浅色') {
+        assert.equal(await app.evaluate(() => process.env.CODEX_HOME), codexHome);
+        const setup = p.locator('.setup-panel');
+        const file = path.join(codexHome, 'config.toml');
+        assert.ok(!fs.existsSync(file));
+        await setup.getByRole('button', { name: '一键接入' }).click();
+        await setup.getByText('已注册', { exact: true }).waitFor({ timeout: 15000 });
+        const original = fs.readFileSync(file, 'utf8');
+        assert.match(original, /^cwd = /m);
+        fs.writeFileSync(file, original.replace(/^cwd = .*$/m, 'tool_timeout_sec = 30'));
+        await setup.getByRole('button', { name: '重新检查' }).click();
+        await setup.getByRole('button', { name: '修复接入' }).click({ timeout: 15000 });
+        await setup.getByText('已注册', { exact: true }).waitFor({ timeout: 15000 });
+        const repaired = fs.readFileSync(file, 'utf8');
+        assert.match(repaired, /^tool_timeout_sec = 30/m);
+        assert.ok(repaired.includes(original.match(/^cwd = .*$/m)[0]));
+      }
       const bounds = await row(preview, 2);
       const inset = await p.locator('.pagehead').evaluate((el) => {
         const line = getComputedStyle(el, '::after');
@@ -221,7 +239,7 @@ async function verifyControlRows(app, p) {
     electron.launch({
       executablePath: exe,
       args: process.argv[2] ? [] : [root],
-      env: { ...process.env, AGENTOFFICE_DB: db },
+      env: { ...process.env, CODEX_HOME: codexHome, AGENTOFFICE_DB: db },
       timeout: 20000,
     });
   const app = await launch();

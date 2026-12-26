@@ -58,18 +58,19 @@ npm.cmd start
 
 ## 让 Codex 建组
 
-将仓库或程序放在准备长期使用的位置。打开「接入 Codex」，点击 **复制接入提示词**，粘贴到本机可信的 Codex 会话并发送。提示词根据当前安装位置生成，首次接入会引导 Codex 注册服务，已有同路径的注册会检查并修复启动目录。
+安装 Codex 命令行工具后，打开 **接入 Codex**。首次使用点 **一键接入**。旧版注册缺少启动目录时，点 **修复接入**。打开页面只检查本机配置。确认接入后，可信的 Codex 会话可读写所有非示例项目。
 
-**固定服务启动目录。** 首次注册和从旧版升级都要检查用户配置 `~/.codex/config.toml`（设置了 `CODEX_HOME` 时用该目录下的 `config.toml`）。在 `[mcp_servers.agentoffice]` 下，`args` 中的脚本路径指向 `mcp.cjs`，`cwd` 指向它所在的绝对目录。这样即使原会话的工作文件夹被移动或删除，服务也能启动。
+从 GitHub 克隆后，也可以直接在仓库根目录运行内置脚本，无需先安装桌面依赖。
 
-| 运行方式 | 应设为 `cwd` 的目录 |
-| --- | --- |
-| 从 GitHub 克隆源码运行 | 仓库根目录下的 `bridge` |
-| 运行 Windows 成品 | `AgentOffice.exe` 同目录下的 `resources/app/bridge` |
+```powershell
+node.exe --no-warnings .\bridge\setup.cjs --apply
+```
 
-用 `codex.exe mcp get agentoffice --json` 核对 `transport.args` 和 `transport.cwd`。只运行 `mcp add` 可能会漏掉 `cwd`。需要手动设置时，[接入指南](./接入指南.md#2-注册-mcp-服务)提供了生成本机路径的 PowerShell 命令。
+脚本会根据自身位置设置服务和启动目录，避免旧会话的工作文件夹被移走后无法连接。重复执行会保留正确的配置。只想检查时改用 `--check`。成品版路径、同名服务冲突和手动设置见[接入指南](./接入指南.md#2-注册-mcp-服务)。
 
 **验证连接**
+
+显示「已注册」后，点 **复制验证提示词**，发给要使用的会话。也可以直接发送下面这句话。
 
 > 请直接调用当前会话的 agentoffice MCP 工具执行 list，只读验证连接。不要用命令行或脚本代替。
 
@@ -127,7 +128,7 @@ npm.cmd start
 | 找不到「交给 Codex」 | 使用真实项目，检查成员是否绑定了外部会话，以及任务是否仍在待开始、待修改或受阻状态。 |
 | 已授权但一直排队 | 查看任务上的等待原因，确认所依赖的任务是否通过验收、成员是否空闲，以及电脑和项目是否还能运行新任务。 |
 | 重启后仍显示工作中 | 先检查实际进程和已生成的文件。确认作业停止后再选「标记为受阻」，避免重复执行。 |
-| 只有部分会话找不到工具，或出现“目录名称无效”（Windows 错误 267） | 检查 `transport.cwd` 是否缺失或失效。脚本匹配时可重新复制接入提示词修复，然后重启 Codex，在原会话验证。 |
+| 只有部分会话找不到工具，或出现“目录名称无效”（Windows 错误 267） | 打开「接入 Codex」，按页面提示修复启动目录。完全退出并重开 Codex，在原会话验证。 |
 | 移动仓库或程序后 MCP 失效 | 按[接入指南](./接入指南.md#2-注册-mcp-服务)确认是同一安装后，同时更新 `args` 中的脚本绝对路径和 `cwd`。 |
 
 ## 数据与隐私
@@ -142,7 +143,7 @@ npm.cmd start
 | --- | --- |
 | `npm.cmd test` | 运行数据库、角色范围、MCP、队列和模拟执行器测试。 |
 | `npm.cmd run build` | 使用 Vite 构建桌面前端。修改界面后需重新构建。 |
-| `npm.cmd run test:desktop` | 构建后用 Playwright 检查桌面主流程，使用独立测试库。 |
+| `npm.cmd run test:desktop` | 构建后用 Playwright 检查桌面主流程，使用独立测试库和临时 Codex 配置。已安装 Codex CLI 时，可先设置 `$env:AGENTOFFICE_TEST_SETUP = '1'`，额外验证首次接入和旧配置修复。 |
 | `npm.cmd run pack` | 在 Windows 上生成 `release\AgentOffice`，发布时保留完整程序目录。 |
 
 `ui/` 包含 React 界面，`core/` 管理 SQLite 和负载判断，`bridge/` 提供 MCP 与 CLI，`runner/` 处理单次授权和托管执行。提交变更时请附复现步骤与测试结果。不要提交 `node_modules/`、`dist/`、`release/`、`work/`、本地数据库或登录配置。

@@ -10,10 +10,36 @@ const { createRunner } = require('./runner/index.cjs');
 const { pathToFileURL } = require('node:url');
 const populate = require('./demo.cjs');
 const page = pathToFileURL(path.join(__dirname, 'dist/index.html')).href;
-const bridgeDir = path.join(__dirname, 'bridge');
-const bridge = path.join(bridgeDir, 'mcp.cjs');
-const samePath = (value, expected) =>
-  typeof value === 'string' && path.isAbsolute(value) && path.relative(value, expected) === '';
+const setup = path.join(__dirname, 'bridge', 'setup.cjs');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
+async function registration(apply) {
+  // Use the system runtime that Codex can launch independently of Electron.
+  const node = (process.env.PATH || '')
+    .split(path.delimiter)
+    .map((s) => s.replace(/^"|"$/g, ''))
+    .filter((dir) => path.isAbsolute(dir))
+    .map((dir) => path.join(dir, process.platform === 'win32' ? 'node.exe' : 'node'))
+    .find((file) => {
+      try {
+        return fs.statSync(file).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (!node)
+    return { state: 'error', message: '未找到 Node.js。请安装 22.x（至少 22.16.0）或 24 及以上版本后重开应用。' };
+  try {
+    const { stdout } = await execFile(node, ['--no-warnings', setup, apply ? '--apply' : '--check', '--json'], {
+      cwd: path.dirname(setup),
+      windowsHide: true,
+      timeout: 12000,
+      maxBuffer: 16384,
+    });
+    return JSON.parse(stdout);
+  } catch {
+    return { state: 'error', message: '接入脚本未正常完成。请检查 Node.js 和应用文件，重新检查配置。' };
+  }
+}
 const base = path.dirname(defaultDbPath()),
   exampleFile = path.join(base, 'example.sqlite');
 const allow = new Set([
@@ -84,24 +110,8 @@ async function handle(action, arg) {
   if (action === 'previewStatus') {
     return require('./bridge/tools.cjs').invoke(arg.demo ? demo() : db, 'status', arg.params);
   }
-  if (action === 'registration') {
-    try {
-      const binary = require('./runner/codex.cjs').locateCodex();
-      const { stdout } = await require('node:util').promisify(require('node:child_process').execFile)(
-        binary,
-        ['mcp', 'get', 'agentoffice', '--json'],
-        { windowsHide: true, timeout: 4000 },
-      );
-      const { enabled, transport } = JSON.parse(stdout);
-      if (!enabled || transport?.type !== 'stdio' || !transport.args?.some((arg) => samePath(arg, bridge)))
-        return 'other';
-      // Without an explicit cwd, a deleted chat folder can prevent Node from starting.
-      return samePath(transport.cwd, bridgeDir) ? 'registered' : 'needsCwd';
-    } catch {
-      return 'unknown';
-    }
-  }
-  if (action === 'config') return { db: defaultDbPath(), bridge, bridgeDir, version: app.getVersion() };
+  if (action === 'registration' || action === 'setup') return registration(action === 'setup');
+  if (action === 'config') return { db: defaultDbPath(), setup, version: app.getVersion() };
   if (action === 'copy') {
     clipboard.writeText(String(arg.text));
     return true;
