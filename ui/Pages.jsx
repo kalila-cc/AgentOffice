@@ -694,16 +694,23 @@ function ConnectionSetup() {
 function Bridge() {
   const { data } = useDesk();
   const prompt = data.demo
-    ? '请使用 agentoffice，根据我描述的目标创建项目，登记当前会话为项目负责人。按职责组建部门，每项任务对应一份可独立验收的成果。先把分工汇总给我确认，暂不启动任务。'
+    ? '请先读 agentoffice 的 project 指南，查重后按我的目标建立项目，登记当前会话为负责人。按项目负责人、部门主管、一线成员三级分工，同岗可多人，每项任务都应能独立验收。先给我分工方案，暂不开新会话或启动任务。'
     : '使用 agentoffice 的 status 查询项目 ' +
       data.project.id +
       '，按当前会话的职责查看任务和直属成员的汇报。告诉我已验收的成果、遇到的问题和需要我决定的事项。保存 cursor，收到新消息后再用 changes 查询变化。';
+  const collaborate =
+    '请按我已确认的分工，使用 agentoffice 管理' +
+    (data.demo ? '本项目' : '项目 ' + data.project.id) +
+    '。先读 project 指南，核对部门主管和一线成员，保留原任务与成果。请为分工内缺少独立会话的成员各创建一个侧栏 Codex 会话，复用已有会话，绑定真实会话 ID，不用子代理。请向这些会话发送必要的派工、恢复和返工消息，按 dispatch 分批开工，逐级验收汇报。';
   return (
     <section className="settings-section">
       <ConnectionSetup />
       <LiveStatus />
       <h3>{data.demo ? '接入后，让 Codex 创建项目' : '接入后，让 Codex 查询当前项目'}</h3>
       <CodeSnippet text={prompt} />
+      <h3>让独立会话协作</h3>
+      <p>确认分工后再发给项目负责人。发送下方指令会授权创建会话、发送任务消息和开始工作，可能消耗额度。</p>
+      <CodeSnippet text={collaborate} />
       <h3>两种协作方式</h3>
       <p>
         <b>使用已有会话</b> 让当前 Codex 会话通过 agentoffice 查看分工、更新进度并提交成果。绑定会话 ID

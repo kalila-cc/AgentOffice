@@ -5,13 +5,14 @@
 // the first project operation. Discovery and guide requests need no database.
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
+const { setTimeout: sleep } = require('node:timers/promises');
 const { tools, lazyStore, invoke, instructions } = require('./tools.cjs');
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const record = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const error = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
-function server() {
-  const db = lazyStore();
+function server(db = lazyStore()) {
+  const pending = new Map();
   let version;
   function receive(line) {
     let request;
@@ -25,9 +26,13 @@ function server() {
     }
     const { id, method, params = {} } = request;
     // In particular, notifications must never trigger a write.
-    if (!Object.hasOwn(request, 'id')) return;
+    if (!Object.hasOwn(request, 'id')) {
+      if (method === 'notifications/cancelled') pending.get(params?.requestId)?.abort();
+      return;
+    }
     if (typeof id !== 'string' && !Number.isSafeInteger(id)) return error(null, -32600, 'Invalid request id');
     if (!record(params)) return error(id, -32602, 'Expected object parameters');
+    if (pending.has(id)) return error(id, -32600, 'Request already pending');
     const success = (result) => ({ jsonrpc: '2.0', id, result });
     if (method === 'ping') return success({});
     if (method === 'initialize') {
@@ -48,26 +53,67 @@ function server() {
     if (method === 'resources/templates/list') return success({ resourceTemplates: [] });
     if (method !== 'tools/call') return error(id, -32601, 'Method not found');
     if (!tools.some((t) => t.name === params.name)) return error(id, -32602, 'Unknown tool');
-    try {
-      const data = invoke(db, params.name, params.arguments === undefined ? {} : params.arguments);
+    const args = params.arguments === undefined ? {} : params.arguments;
+    function done(data) {
       const result = { content: [{ type: 'text', text: JSON.stringify(data) }], isError: false };
       if (record(data) && version >= '2025-06-18') result.structuredContent = data;
       return success(result);
+    }
+    function fail(cause) {
+      const hint = ['AO_PROJECT_LIMIT', 'AO_HEAVY_LIMIT'].includes(cause.code)
+        ? '。本次未开工，结束本轮。负责人下次查看 status 的 dispatch，按原任务重新调度。'
+        : '';
+      return success({ content: [{ type: 'text', text: (cause.message || '操作失败') + hint }], isError: true });
+    }
+    // Only a validated start blocked by the short observation window can wait.
+    // The transaction has rolled back. Keep stdin responsive and hold no lock.
+    async function deferStart(first) {
+      const controller = new AbortController();
+      pending.set(id, controller);
+      const guarded = { ...args, ...first.expected };
+      let reason = first;
+      try {
+        // At most two windows (24 s total) if another process wins the first slot.
+        for (let i = 0; i < 2 && reason.cooldownMs; i++) {
+          await sleep(reason.cooldownMs, undefined, { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          try {
+            return done(db.call('startPack', guarded));
+          } catch (cause) {
+            reason = cause;
+          }
+        }
+        return fail(reason);
+      } catch (cause) {
+        if (!controller.signal.aborted) return fail(cause);
+      } finally {
+        pending.delete(id);
+      }
+    }
+    try {
+      return done(invoke(db, params.name, args));
     } catch (cause) {
-      return success({ content: [{ type: 'text', text: cause.message || '操作失败' }], isError: true });
+      if (params.name === 'startPack' && cause.cooldownMs && cause.expected) return deferStart(cause);
+      return fail(cause);
     }
   }
-  return { receive, close: () => db.close() };
+  function close() {
+    for (const controller of pending.values()) controller.abort();
+    db.close();
+  }
+  return { receive, close };
 }
 
 async function stdio() {
   const rpc = server();
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
+  const send = (reply) => !reply || process.stdout.write(JSON.stringify(reply) + '\n');
   try {
     for await (const line of input) {
       if (!line.trim()) continue;
       const reply = rpc.receive(line);
-      if (reply && !process.stdout.write(JSON.stringify(reply) + '\n')) await once(process.stdout, 'drain');
+      if (reply instanceof Promise) reply.then(send);
+      else if (!send(reply)) await once(process.stdout, 'drain');
     }
   } finally {
     rpc.close();

@@ -560,10 +560,20 @@ class Store {
       );
       this.#capacity(p, m.id);
       if (w.workload === 'heavy') {
-        const { maxHeavy, activeHeavy, reason } = this.#limits();
+        const { maxHeavy, activeHeavy, reason, cooldownMs } = this.#limits();
         if (activeHeavy >= maxHeavy) {
           const error = new Error('暂时无法开始高负载任务。' + (reason || '已达到同时运行的上限，请稍后再试'));
           error.code = 'AO_HEAVY_LIMIT';
+          if (cooldownMs > 0) {
+            error.cooldownMs = cooldownMs;
+            // A delayed MCP request must match the exact assignment originally checked.
+            error.expected = {
+              expectedAssigneeId: m.id,
+              expectedSessionId: m.sessionId,
+              expectedStatus: w.status,
+              expectedUpdatedAt: w.updatedAt,
+            };
+          }
           throw error;
         }
         this.#sql('UPDATE officeLimits SET lastHeavyAt=? WHERE id=1').run(Date.now());

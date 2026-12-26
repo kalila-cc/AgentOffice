@@ -6,6 +6,7 @@ const os = require('node:os'),
   path = require('node:path');
 const { execFile } = require('node:child_process');
 const GiB = 2 ** 30;
+const heavyIntervalMs = 12000;
 let sample,
   observed = null,
   graphics = null,
@@ -95,10 +96,11 @@ function decide({
     16,
   );
   const ceiling = maxHeavy > 0 ? Math.min(maxHeavy, machine) : machine;
-  const cooling = activeHeavy > 0 && lastHeavyAt > 0 && now - lastHeavyAt < 12000;
+  const remaining = activeHeavy > 0 && lastHeavyAt > 0 ? lastHeavyAt + heavyIntervalMs - now : 0;
   const freeSlots = Math.floor((freeGB - reserve) / Math.min(3.5, Math.max(1, totalGB * 0.15)));
   let slots = Math.max(0, Math.min(ceiling - activeHeavy, freeSlots)),
-    reason = '';
+    reason = '',
+    cooldownMs = 0;
   if (activeHeavy >= ceiling) {
     reason = '高负载任务已达上限';
   } else if (slots < 1) {
@@ -110,8 +112,9 @@ function decide({
   } else if (gpu && (gpu.busy >= 92 || gpu.free < Math.max(0.8, gpu.total * 0.1))) {
     slots = 0;
     reason = '显卡繁忙或可用显存不足';
-  } else if (cooling) {
+  } else if (remaining > 0) {
     slots = 0;
+    if (remaining <= heavyIntervalMs) cooldownMs = remaining;
     reason = '上一项高负载任务刚启动，正在观察电脑负载';
   } else if (cpuPct === null) {
     slots = Math.min(slots, 1);
@@ -131,6 +134,8 @@ function decide({
     ceiling,
     machine,
     reason,
+    // Only the observation window has a known end. Never auto-retry resource pressure.
+    ...(cooldownMs ? { cooldownMs } : {}),
     threads,
     cores,
     cpuName,

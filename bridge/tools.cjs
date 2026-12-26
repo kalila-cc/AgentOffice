@@ -5,7 +5,7 @@
 const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
 const instructions =
-  '首次协作按职责用 guide 查阅指南，省略 topic 看目录。用 list 查项目。决策前用 status 传自己的 memberId 并保存 cursor，下次唤醒后按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等高负载任务先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。工具只管理本机协作记录，不会启动会话。';
+  '建组前先读 guide 的 project 章节。按项目负责人、部门主管、一线成员三级分工，同岗可多人，团队人数可以超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。用 list 查项目。决策前用 status 传自己的 memberId，检查 departments 和 dispatch，保存 cursor。下次唤醒后按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。按可独立验收的成果派工，汇总后只向直属上级汇报。渲染、转码、批量生成、全量编译等高负载任务先标记 workload=heavy。只有 startPack 成功才开工，失败就结束本轮等调度，不轮询。工具只管理本机协作记录，不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
@@ -53,7 +53,7 @@ add(
 const scope = { projectId: id, memberId: id, departmentId: id, limit: int(1, 100) };
 add(
   'status',
-  '按 memberId 查询项目、部门或个人的进度。返回受阻、待验收和可开始的任务，以及直属汇报、同岗位成员的工作量和剩余名额。可按 departmentId 缩小范围。每类默认 8 条。保存 cursor。',
+  '按 memberId 查询进度、直属汇报、待验收项和剩余名额。负责人看 departments 了解各部门一线人数，看 dispatch 选择本批可调度成员，含休眠成员。ready 是全部候选，held 给出暂缓原因。可传 departmentId。每类默认 8 条。保存 cursor。',
   scope,
   ['projectId'],
   true,
@@ -87,7 +87,7 @@ add(
 );
 add(
   'createProject',
-  '创建项目并注册负责人，返回 leadId。可指定负责人的真实会话 ID。',
+  '先读 guide 的 project 章节。创建项目并登记负责人，返回 leadId。maxActive 限制同时工作人数，不限制团队规模。可传真实会话 ID。',
   { ...lead, ...cap },
   ['name'],
   false,
@@ -98,7 +98,7 @@ add('updateProject', '修改目标、并发上限或归档状态。', { projectI
 ]);
 add(
   'createDepartment',
-  '创建部门与部门负责人。返回 leadId。',
+  '创建部门和主管，返回 leadId。按可并行的完整成果用 createMember 补齐一线成员，允许同岗多人。',
   { projectId: id, ...lead },
   ['projectId', 'name'],
   false,
@@ -107,7 +107,7 @@ add(
 add('updateDepartment', '调整部门名称或职责。', { departmentId: id, ...person }, ['departmentId']);
 add(
   'createMember',
-  '添加一名成员。同一岗位可有多人。整理信息用 medium，复杂任务用 xhigh。',
+  '为部门添加一线成员，同一岗位可有多人。独立会话一人一个，用真实 sessionId 绑定。整理信息用 medium，复杂任务用 xhigh。',
   member,
   ['departmentId', 'name', 'role'],
   false,
@@ -136,7 +136,7 @@ add('updatePack', '修改任务内容、分工、依赖或负载等级。省略 
 ]);
 add(
   'startPack',
-  '申请开始任务、按意见修改或恢复受阻任务。高负载工作先标记 heavy。成功后才可执行，失败则结束本轮等待，禁止轮询。此调用不启动模型。',
+  '申请开工、修改或恢复受阻任务。重活先标记 heavy。MCP 遇到短暂负载观察期会在本次请求内等待，最多两轮。仅成功后执行。失败则结束本轮，等负责人重新调度，不轮询。此调用不启动模型。',
   { packId: id },
   ['packId'],
 );

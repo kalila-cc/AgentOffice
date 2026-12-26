@@ -66,6 +66,7 @@ function buildStatus(raw, view, limit) {
       mode: limits.mode,
       ceiling: limits.ceiling,
       reason: limits.reason || '',
+      ...(limits.cooldownMs ? { cooldownMs: limits.cooldownMs } : {}),
     },
   };
   const allPacks = new Map(raw.packs.map((p) => [p.id, p]));
@@ -87,6 +88,8 @@ function buildStatus(raw, view, limit) {
     id: m.id,
     name: brief(m.name, 36),
     role: brief(m.role, 36),
+    kind: m.kind,
+    hasSession: Boolean(m.sessionId),
     departmentId: m.departmentId,
     status: m.status,
     open: workByMember.get(m.id) || 0,
@@ -114,6 +117,26 @@ function buildStatus(raw, view, limit) {
     }
   }
   const byId = new Map(staff.map((m) => [m.id, m]));
+  const departments = new Map();
+  if (scope.type !== 'personal') {
+    for (const d of raw.departments) {
+      if (!staffIds.has(d.leadId)) continue;
+      departments.set(d.id, {
+        id: d.id,
+        name: brief(d.name, 36),
+        leadId: d.leadId,
+        workers: 0,
+        unbound: 0,
+        leadOpen: workByMember.get(d.leadId) || 0,
+      });
+    }
+    for (const m of staff) {
+      const d = departments.get(m.departmentId);
+      if (!d) continue;
+      if (m.kind === 'worker') d.workers++;
+      if (!m.sessionId) d.unbound++;
+    }
+  }
   const working = [],
     blocked = [],
     unmet = [],
@@ -153,6 +176,28 @@ function buildStatus(raw, view, limit) {
     if (reason) held.push({ ...row, reason });
     else ready.push(row);
   }
+  // "ready" is a per-task check. "dispatch" is one feasible batch, not a
+  // reservation. Starting a heavy task immediately opens an observation window.
+  const dispatch = [];
+  const chosen = new Set();
+  let heavy = false;
+  const candidates = ready.toSorted(
+    (a, b) => Number(!!byId.get(b.assigneeId).sessionId) - Number(!!byId.get(a.assigneeId).sessionId),
+  );
+  for (const row of candidates) {
+    if (dispatch.length >= Math.min(limit, capacity.available)) break;
+    const m = byId.get(row.assigneeId);
+    if (chosen.has(m.id) || m.status === 'working' || (heavy && row.workload === 'heavy')) continue;
+    chosen.add(m.id);
+    if (row.workload === 'heavy') heavy = true;
+    dispatch.push({
+      packId: row.id,
+      memberId: m.id,
+      memberStatus: m.status,
+      hasSession: Boolean(m.sessionId),
+      workload: row.workload,
+    });
+  }
   const review = raw.packs
     .filter((p) => p.status === 'review' && related.has(p.id))
     .map((p) => ({
@@ -182,9 +227,11 @@ function buildStatus(raw, view, limit) {
     unmet: page(unmet, limit),
     review: page(review, limit),
     ready: page(ready, limit),
+    dispatch,
     held: page(held, limit),
     reports,
     roles: page([...groups.values()], limit),
+    ...(scope.type !== 'personal' ? { departments: page([...departments.values()], limit) } : {}),
     members: page(members, limit),
   };
 }
@@ -198,7 +245,12 @@ function decisionView(store, args) {
   const { scope, staffIds, related, deps } = view;
   const signature = tag([scope.type, scope.projectId, scope.departmentId, scope.memberId]);
   const shape = scope.type === 'project' ? 'all' : tag([[...staffIds], [...related], [...deps]]);
-  const cursorFor = (id) => ['v1', signature, shape, id || 'start'].join('.');
+  // The shared heavy limit can recover with no new event in this project.
+  // A single flag in the opaque cursor lets the next natural wake detect it.
+  const heavyHeld =
+    raw.limits.activeHeavy >= raw.limits.maxHeavy &&
+    view.own.some((p) => p.workload === 'heavy' && ['todo', 'rework'].includes(p.status));
+  const cursorFor = (id) => ['v1', signature, shape + (heavyHeld ? '~held' : ''), id || 'start'].join('.');
   const newest = raw.events[0]?.id;
   if (!args.cursor) return { ...buildStatus(raw, view, args.limit ?? 8), cursor: cursorFor(newest) };
   const [version, filter, previous, after, ...extra] = args.cursor.split('.');
@@ -211,7 +263,13 @@ function decisionView(store, args) {
   const result = { events: [], cursor: cursorFor(newest) };
   // Reassignment or a transfer can move past events out of scope. Signal
   // that a fresh snapshot is needed even when there is no visible new event.
-  if (shape !== previous) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status';
+  if (shape !== previous.replace(/~held$/, '')) result.refresh = '团队、任务或依赖关系有变化，请重新调用 status';
+  else if (
+    previous.endsWith('~held') &&
+    !heavyHeld &&
+    buildStatus(raw, view, view.own.length).ready.items.some((p) => p.workload === 'heavy')
+  )
+    result.refresh = '高负载任务恢复可申请状态，请用 status 核对 dispatch 后再调度';
   for (let i = end - 1; i >= 0; i--) {
     const e = raw.events[i];
     const linked = e.packId && deps.has(e.packId);

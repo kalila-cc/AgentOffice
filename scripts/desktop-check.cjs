@@ -97,6 +97,14 @@ async function verifySetupPrompt(app, p) {
     assert.doesNotMatch(copied, /\n|mcp (add|remove)|config\.toml|createProject|undefined|浮岛物语/);
     assert.ok(await setup.evaluate((el) => el.scrollWidth <= el.clientWidth));
     await toggle.click();
+    const team = p.locator('.codeblock').filter({ hasText: '侧栏 Codex 会话' });
+    await team.getByRole('button').click();
+    const collaboration = await capture.evaluate((c) => c.read());
+    assert.equal(collaboration, await team.locator('code').innerText());
+    assert.match(collaboration, /已确认.*一线成员.*复用已有会话.*不用子代理.*dispatch/);
+    assert.doesNotMatch(collaboration, /浮岛物语|undefined/);
+    assert.ok(await team.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await setup.scrollIntoViewIfNeeded();
   } finally {
     await capture.evaluate((c) => c.restore());
     await capture.dispose();

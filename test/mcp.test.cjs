@@ -168,6 +168,66 @@ test('成品版 guide 读取安装根目录的最新指南，缺失时只影响�
   assert.throws(() => guide('../README.md'), /未知主题/);
 });
 
+function delayedStart(t, windows = 1) {
+  const { Store } = require('../core/store.cjs');
+  const { server } = require('../bridge/mcp.cjs');
+  let checks = 0;
+  const db = new Store(':memory:', {
+    capacity: () => (++checks <= windows ? { maxHeavy: 0, cooldownMs: 10, reason: '观察期' } : { maxHeavy: 2 }),
+  });
+  const rpc = server(db);
+  t.after(() => rpc.close());
+  const send = (data) => rpc.receive(JSON.stringify({ jsonrpc: '2.0', ...data }));
+  send(init('2025-11-25'));
+  const project = db.call('createProject', { name: '并行验证', sessionId: 'old' });
+  const pack = db.call('createPack', {
+    projectId: project.id,
+    title: '渲染',
+    assigneeId: project.leadId,
+    workload: 'heavy',
+  });
+  const args = { packId: pack.id, actorId: project.leadId };
+  const start = () => send({ id: 1, method: 'tools/call', params: { name: 'startPack', arguments: args } });
+  const status = () => db.call('getPack', { packId: pack.id }).status;
+  return { db, rpc, args, send, start, status, checks: () => checks };
+}
+
+test('MCP 观察期异步等待并重新竞争名额，不占写锁、不阻塞其他请求', async (t) => {
+  const { db, send, start, status, checks } = delayedStart(t, 2);
+  const pending = start();
+  assert.equal(db.db.isTransaction, false);
+  assert.equal(status(), 'todo');
+  assert.deepEqual(send({ id: 2, method: 'ping' }).result, {});
+  assert.equal((await pending).result.structuredContent.status, 'working');
+  assert.equal(status(), 'working');
+  assert.equal(checks(), 3);
+});
+
+test('开工最多等两个观察期，资源不足直接返回，不留下后台作业', async (t) => {
+  const { db, start, checks, status } = delayedStart(t, 3);
+  assert.match((await start()).result.content[0].text, /未开工/);
+  assert.equal(checks(), 3);
+  db.capacity = () => ({ maxHeavy: 0, reason: '内存不足' });
+  assert.match(start().result.content[0].text, /内存不足/);
+  assert.equal(status(), 'todo');
+});
+
+test('观察期间修改任务、换会话或取消请求均不能开工，断开连接也撤销等待', async (t) => {
+  for (const change of ['edit', 'bind', 'cancel', 'close']) {
+    const { db, rpc, args, start, send, status, checks } = delayedStart(t);
+    const pending = start();
+    if (change === 'edit') db.call('updatePack', { packId: args.packId, title: '新要求' });
+    if (change === 'bind') db.call('updateMember', { memberId: args.actorId, sessionId: 'new' });
+    if (change === 'cancel') send({ method: 'notifications/cancelled', params: { requestId: 1 } });
+    if (change === 'close') rpc.close();
+    const reply = await pending;
+    if (change === 'edit' || change === 'bind') assert.match(reply.result.content[0].text, /已变更/);
+    else assert.equal(reply, undefined);
+    assert.equal(checks(), 1);
+    if (change !== 'close') assert.equal(status(), 'todo');
+  }
+});
+
 test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合并收件', { timeout: 20000 }, async (t) => {
   const { options } = fixture(t);
   const child = spawn(process.execPath, ['--no-warnings', entry('mcp')], options);

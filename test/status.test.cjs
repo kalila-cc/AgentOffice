@@ -36,6 +36,71 @@ function team(t) {
   return { db, write, p, projectId, a, b, m, n, x, join, assign, status, diff, start, submit };
 }
 
+test('部门人数独立于开工上限，调度按人去重、优先已绑定成员并错开重活', (t) => {
+  const { p, a, b, m, n, x, write, assign, status, projectId } = team(t);
+  const empty = write('createDepartment', { projectId, name: '测试部' });
+  assign({ id: empty.leadId }, '主管亲自测试');
+  write('updateMember', { memberId: m.id, status: 'sleeping' });
+  const one = assign(m, '动作一', { workload: 'heavy' });
+  assign(m, '动作二');
+  const two = assign(n, '特效', { workload: 'heavy' });
+  const three = assign(x, '普通工作');
+  const state = status(p.leadId);
+  assert.equal(state.capacity.max, 3);
+  assert.equal(state.members.total, 7);
+  assert.equal(state.ready.total, 5);
+  assert.deepEqual(
+    state.departments.items.map((d) => [d.workers, d.unbound, d.leadOpen]),
+    [
+      [2, 1, 0],
+      [1, 1, 0],
+      [0, 1, 1],
+    ],
+  );
+  assert.equal(state.members.items.find((i) => i.id === m.id).kind, 'worker');
+  assert.equal(state.dispatch.length, 3);
+  assert.deepEqual(
+    state.dispatch.slice(0, 2).map((i) => i.packId),
+    [one.id, three.id],
+  );
+  assert.equal(state.dispatch[0].memberStatus, 'sleeping');
+  assert.equal(state.dispatch[0].hasSession, true);
+  assert.equal(state.dispatch[2].hasSession, false);
+  assert.ok(!state.dispatch.some((i) => i.packId === two.id));
+  assert.deepEqual(
+    status(a.leadId).departments.items.map((d) => d.id),
+    [a.id],
+  );
+  assert.equal(status(m.id).departments, undefined);
+  assert.doesNotMatch(JSON.stringify(status(a.leadId)), /session-|普通工作|测试部/);
+  assert.equal(status(p.leadId, { limit: 1 }).dispatch.length, 1);
+  write('updateProject', { projectId, maxActive: 1 });
+  assert.equal(status().dispatch.length, 1);
+  write('startPack', { packId: one.id });
+  assert.deepEqual(status().dispatch, []);
+  assert.equal(status(b.leadId).ready.total, 0);
+});
+
+test('负载恢复无需写项目事件，下次 changes 提示调度一次，避免重复通知', (t) => {
+  const { db, a, b, m, n, assign, status, diff } = team(t);
+  let held = true;
+  db.capacity = () => (held ? { maxHeavy: 0, cooldownMs: 2000, reason: '观察期' } : { maxHeavy: 2 });
+  assign(n, '普通任务');
+  assign(m, '渲染', { workload: 'heavy' });
+  const before = status(a.leadId);
+  const other = status(b.leadId);
+  assert.equal(before.capacity.heavy.cooldownMs, 2000);
+  assert.equal(before.held.total, 1);
+  assert.equal(diff(before.cursor, a.leadId).refresh, undefined);
+  held = false;
+  const recovered = diff(before.cursor, a.leadId);
+  assert.deepEqual(recovered.events, []);
+  assert.match(recovered.refresh, /dispatch/);
+  assert.equal(diff(recovered.cursor, a.leadId).refresh, undefined);
+  assert.equal(diff(other.cursor, b.leadId).refresh, undefined);
+  assert.equal(status(a.leadId).dispatch.length, 2);
+});
+
 test('决策快照按组织层级计算，分离直属汇报、并发、阻塞、验收与可开工包', (t) => {
   const { write, p, a, b, m, n, x, assign, status, start, submit } = team(t);
   const upstream = assign(x, '外部项目内部名称', { workload: 'heavy' });
