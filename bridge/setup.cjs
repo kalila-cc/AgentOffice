@@ -67,7 +67,7 @@ function inspect({ config, layers }) {
     (s.args.length === 1 || (s.args.length === 2 && s.args[0] === '--no-warnings')) &&
     samePath(s.args.at(-1), script);
   if (!matches(local) || !matches(active))
-    return blocked('同名服务的启动命令或脚本路径不同，已保留原配置。请按接入指南核对安装位置。');
+    return blocked('同名服务的启动命令或脚本路径不同，已保留原配置。请查看 README.md 中的「核对和迁移配置」。');
   if (!samePath(local.cwd, __dirname))
     return { state: 'needsCwd', message: '服务可能依赖已失效的会话目录。修复时只更新启动目录。' };
   if (!samePath(active.cwd, __dirname)) return blocked('启动目录被其他配置覆盖，请检查 Codex 配置。');
