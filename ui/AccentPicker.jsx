@@ -1,7 +1,7 @@
 'use client';
 
-import { useLayoutEffect, useState } from 'react';
-import { Palette, ArrowCounterClockwise, Check } from '@phosphor-icons/react';
+import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { Palette, ArrowCounterClockwise, Check, DropHalf } from '@phosphor-icons/react';
 import './accent.css';
 
 const presets = [
@@ -13,13 +13,18 @@ const presets = [
   ['iris', '鸢尾紫', '#8962bd'],
 ];
 const key = 'office-accent';
-const initial = { id: 'gold', custom: '#98653e' };
+const initial = { id: 'gold', custom: '#98653e', glass: true };
+const opaque = window.matchMedia('(prefers-reduced-transparency: reduce), (forced-colors: active)');
+function watchTransparency(change) {
+  opaque.addEventListener('change', change);
+  return () => opaque.removeEventListener('change', change);
+}
 const valid = (s) => typeof s === 'string' && /^#[a-f0-9]{6}$/i.test(s);
 function preference() {
   try {
     const saved = JSON.parse(localStorage.getItem(key));
     if (valid(saved?.custom) && (saved.id === 'custom' || presets.some(([id]) => id === saved.id)))
-      return saved;
+      return { id: saved.id, custom: saved.custom, glass: saved.glass !== false };
   } catch {
     // A malformed preference must not prevent the workspace from loading.
   }
@@ -30,6 +35,8 @@ export default function AccentPicker() {
   const [choice, setChoice] = useState(preference);
   const [draft, setDraft] = useState(choice.custom);
   const [storageError, setStorageError] = useState(false);
+  const solid = useSyncExternalStore(watchTransparency, () => opaque.matches);
+  const glass = choice.glass && !solid;
   const selected = presets.find(([id]) => id === choice.id);
   const label = selected?.[1] ?? '自定义';
   const seed = selected?.[2] ?? choice.custom;
@@ -37,10 +44,9 @@ export default function AccentPicker() {
     const root = document.documentElement;
     root.style.setProperty('--seed', seed);
     root.dataset.accent = choice.id;
-  }, [choice.id, seed]);
-  function select(id, custom = choice.custom) {
-    const next = { id, custom };
-    setDraft(custom);
+    root.dataset.glass = glass ? 'on' : 'off';
+  }, [choice.id, glass, seed]);
+  function save(next) {
     setChoice(next);
     try {
       localStorage.setItem(key, JSON.stringify(next));
@@ -48,6 +54,10 @@ export default function AccentPicker() {
     } catch {
       setStorageError(true);
     }
+  }
+  function select(id, custom = choice.custom) {
+    setDraft(custom);
+    save({ ...choice, id, custom });
   }
   function edit(value) {
     const hex = value.trim().replace(/^#?/, '#');
@@ -130,6 +140,24 @@ export default function AccentPicker() {
             请输入六位颜色值，例如 #A46B38
           </p>
         )}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={glass}
+          disabled={solid}
+          aria-label="角色卡片液态玻璃"
+          className="glass-switch flex w-full items-center gap-3 text-left"
+          onClick={() => save({ ...choice, glass: !choice.glass })}
+        >
+          <DropHalf size={20} weight="duotone" className="shrink-0" />
+          <span>
+            <b>液态玻璃</b>
+            <span className="block text-muted text-xs mt-0.5">
+              {solid ? '系统设置已关闭透明效果' : '仅用于架构图中的角色卡片'}
+            </span>
+          </span>
+          <span className="glass-track ml-auto shrink-0" aria-hidden="true" />
+        </button>
         {storageError && (
           <p role="alert" className="err text-xs mt-2">
             本次已应用，无法保存到本机。

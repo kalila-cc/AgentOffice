@@ -59,7 +59,7 @@ module.exports = function populate(db) {
         }).id,
       );
   }
-  const [art, dev, qa] = team;
+  const [art, dev] = team;
   function pack(assigneeId, title, description, criteria, progress, output = '', dependsOn = []) {
     const id = doOp('createPack', { projectId, title, assigneeId, description, criteria, dependsOn }).id;
     if (progress) {
@@ -159,8 +159,6 @@ module.exports = function populate(db) {
     '',
     [player, scene],
   );
-  for (const id of [art, dev, qa, workers[5], workers[6], workers[7], root])
-    doOp('updateMember', { memberId: id, status: 'sleeping' });
   function report(fromId, text, level = 'normal') {
     doOp('report', { fromId, text, level });
   }
@@ -168,6 +166,6 @@ module.exports = function populate(db) {
   report(workers[1], '法师动作进入细化阶段，正在统一披风配色。');
   report(art, '美术规范已定稿。两个角色的整套动作正在并行制作，港口场景已提交验收。');
   report(dev, '背包读写自测通过，首章任务与背包系统已提交验收。', 'important');
-  report(root, '首章方案已通过，制作正在推进。港口场景和任务系统待验收，暂时无需你介入。');
+  report(root, '首章方案已通过。接下来验收港口场景和任务系统。');
   return project;
 };

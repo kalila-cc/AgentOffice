@@ -1,0 +1,108 @@
+.role-glass {
+  display: none;
+}
+
+/* Keep a single lens across the department heading and its lead. The light
+   falls on the material behind the content, never on the glyphs or portrait. */
+@media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+  :root[data-glass='on'] .map-area:not(.as-list) {
+    --lens-base: color-mix(in srgb, var(--card) 58%, transparent);
+    --lens-depth: 0 7px 15px -6px #07080c80, 0 2px 3px #080a102b,
+      inset 0 2px 3px #ffffff16, inset 0 -3px 6px #05081233, inset 0 0 8px #ffffff0d;
+    --lens-surface:
+      radial-gradient(ellipse 95% 103% at 10% -66%, #ffffff23, #ffffff08 94%, transparent 100%),
+      radial-gradient(ellipse 65% 53% at 87% 121%, #ffffff1c, transparent),
+      linear-gradient(132deg, #ffffff09, transparent 45%, #ffffff06);
+    --lens-edge: linear-gradient(148deg, #ffffff98, #ffffff18 25%, #ffffff05 48%, #ffffff15 79%, #ffffff63);
+    --lens-flare: #ffffff14;
+    --lens-rim: #ffffff66;
+    --lens-bevel: #ffffff1a;
+  }
+  :root[data-glass='on'][data-theme='light'] .map-area:not(.as-list) {
+    --lens-base: #ffffff44;
+    --lens-depth: 0 12px 23px -11px #302c4233, 0 3px 5px -2px #302c421c,
+      inset 0 0 5px #fff6, inset 0 2px 2px #fff5, inset 0 -3px 4px #4c486610;
+    --lens-edge: linear-gradient(149deg, white 4%, #fffd 20%, transparent 43% 60%, #fffb 78%, white 95%);
+    --lens-surface:
+      radial-gradient(ellipse 90% 80% at 3% -42%, #fffb, #ffffff2b 94%, transparent),
+      radial-gradient(ellipse 72% 60% at 99% 148%, #fff9, transparent),
+      linear-gradient(129deg, #ffffff10, #fff3 38%, #ffffff08 53%, transparent);
+    --lens-flare: #ffffffa8;
+    --lens-rim: white;
+  }
+  :root[data-theme='light'] .tree-center:has(#role-lens) {
+    --lens-filter: blur(0.75px) url('#role-lens') saturate(118%);
+  }
+  :root[data-glass='on'] .tree :has(> .role-glass) {
+    isolation: isolate;
+    border-radius: 17px;
+    border-color: transparent;
+    background-color: var(--lens-base);
+    background-image: var(--lens-surface);
+    backdrop-filter: var(--lens-filter, blur(3px) saturate(135%));
+    box-shadow: var(--lens-depth);
+  }
+  :root[data-glass='on'] .tree :is(.root-employee, .twig .member.selected, .boss:has(.member.selected)) {
+    background-image: var(--lens-surface), var(--highlight);
+  }
+  :root[data-glass='on'] .tree :has(> .role-glass):hover {
+    background-color: color-mix(in srgb, var(--tint) 36%, var(--lens-base));
+  }
+  :root[data-glass='on'] .tree :has(> .role-glass):active {
+    background-color: color-mix(in srgb, var(--accent) 14%, var(--lens-base));
+  }
+  :root[data-glass='on'] .role-glass {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    border-radius: inherit;
+    overflow: clip;
+  }
+  .role-glass::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--lens-edge);
+    mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+    mask-composite: exclude;
+  }
+  /* Light cards use the flush highlight alone. A second bevel leaves a visible gap. */
+  :root[data-theme='dark'] .role-glass::after {
+    content: '';
+    position: absolute;
+    inset: 1px;
+    border-radius: inherit;
+    box-shadow: inset 0 -1px 2px var(--lens-bevel), inset 1px 0 2px var(--lens-bevel);
+    mask: linear-gradient(40deg, black, transparent 28%, transparent 70%, black);
+  }
+  .role-glass > span {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 0.26s;
+  }
+  .lens-flare {
+    background: radial-gradient(ellipse closest-side, var(--lens-flare), transparent);
+  }
+  .lens-glint {
+    background:
+      radial-gradient(ellipse 32% 3px at 50% 0, var(--lens-rim), transparent),
+      radial-gradient(ellipse 20% 2px at 50% 100%, var(--lens-rim), transparent);
+  }
+  :root[data-theme='light'] .lens-glint {
+    background:
+      radial-gradient(ellipse 28% 5px at 50% 0, white 16%, transparent),
+      radial-gradient(ellipse 20% 3px at 50% 100%, white 12%, transparent),
+      radial-gradient(ellipse 31% 8px at 50% 103%, #59506938, transparent);
+  }
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    :hover > .role-glass > span {
+      opacity: 1;
+      transition-duration: 0.14s;
+    }
+  }
+}

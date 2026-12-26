@@ -1,5 +1,6 @@
 import { Panorama } from './Art';
 import { WorkSheen } from './WorkSheen';
+import { GlassOptics, RoleGlass } from './RoleGlass';
 import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
 
 import {
@@ -32,6 +33,7 @@ import {
   phaseNames,
   pendingName,
   taskState,
+  shortExcerpt,
   time,
 } from './shared';
 
@@ -136,6 +138,27 @@ function TeamProgress({ m, packs }) {
     </div>
   );
 }
+function LatestReport({ report, author }) {
+  const [expanded, setExpanded] = useState(false);
+  const { text, level } = report;
+  // Keep decisions and urgent risks visible even if they come at the end.
+  const preview = level === 'normal' && Array.from(text).length > 60 ? shortExcerpt(text, 60) : text;
+  return (
+    <div className="rounded-xl panel-note px-3.5 py-3">
+      <div className="flex items-center gap-2 text-[13px] font-medium mb-2">
+        <Avatar m={author} size={23} />
+        <span className="truncate">{author.name}</span>
+        <span className="text-muted text-[11px] shrink-0">项目负责人</span>
+        {preview !== text && (
+          <button className="textbtn ml-auto" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? '收起' : '展开全文'}
+          </button>
+        )}
+      </div>
+      <p className="text-muted leading-[1.8] text-[13px] whitespace-pre-wrap wrap-anywhere">{expanded ? text : preview}</p>
+    </div>
+  );
+}
 function Overview() {
   const { data, byId, nav, viewTask } = useDesk(),
     { project, packs, members, reports } = data;
@@ -229,14 +252,7 @@ function Overview() {
           最新汇报
         </PanelTitle>
         {last ? (
-          <div className="rounded-xl panel-note px-3.5 py-3">
-            <div className="flex items-center gap-2 text-[13px] font-medium mb-2">
-              <Avatar m={byId[last.fromId]} size={23} />
-              {byId[last.fromId].name}
-              <span className="text-muted text-[11px]">项目负责人</span>
-            </div>
-            <p className="text-muted leading-[1.8] line-clamp-5 text-[13px]">{last.text}</p>
-          </div>
+          <LatestReport key={last.id} report={last} author={byId[last.fromId]} />
         ) : (
           <p className="text-[13px] text-muted">项目负责人还没有提交汇报</p>
         )}
@@ -359,6 +375,7 @@ function MemberLine({ m, onSelect, top = false }) {
       className={'member ' + (top ? 'root-employee ' : '') + (member?.id === m.id ? 'selected' : '')}
       onClick={() => onSelect(m.id)}
     >
+      {(top || !manager) && <RoleGlass />}
       {s === 'working' && <WorkSheen memberId={m.id} />}
       <div className="relative shrink-0">
         <Avatar m={m} size={top ? 48 : 38} />
@@ -410,6 +427,7 @@ function Department({ dep, onSelect }) {
   return (
     <section className={'dept' + (member?.departmentId === dep.id ? ' focused' : '')}>
       <div className="boss">
+        <RoleGlass />
         <div className="dept-top">
           <button
             className="flex items-center gap-2 min-w-0 grow"
@@ -537,6 +555,7 @@ function MapView({ deps, onSelect, lead, views, viewKey }) {
         onLostPointerCapture={() => (drag.current = null)}
       >
         <div className="tree-center">
+          <GlassOptics />
           <div ref={tree} className="tree" style={{ zoom: actual }}>
             <MemberLine m={lead} onSelect={onSelect} top />
             {n > 0 ? (

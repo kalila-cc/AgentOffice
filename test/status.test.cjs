@@ -96,6 +96,62 @@ test('推理强度随派工、验收和返工带给正确的成员，调整记�
   assert.equal(status(b.leadId).dispatch[0].thinking, 'xhigh');
 });
 
+test('主管按部门、总负责人按项目等待交付，本人活动优先，收尾后状态与团队快照一致', (t) => {
+  const { db, p, a, b, m, n, x, projectId, assign, start, submit, write, status } = team(t);
+  const ids = [p.leadId, a.leadId, b.leadId, m.id, n.id, x.id];
+  function check(...expected) {
+    const project = status(p.leadId);
+    const team = invoke(db, 'snapshot', { projectId, view: 'team' }).members;
+    for (const rows of [project.members.items, team.items, write('snapshot', { projectId, executionOnly: true }).members])
+      assert.deepEqual(ids.map((id) => rows.find((r) => r.id === id).status), expected);
+    assert.equal(status(a.leadId).members.items.find((r) => r.id === a.leadId).status, expected[1]);
+  }
+  check('idle', 'idle', 'idle', 'idle', 'idle', 'idle');
+  const first = assign(m, '场景');
+  const other = assign(x, '交互', { dependsOn: [first.id] });
+  check('waiting', 'waiting', 'waiting', 'waiting', 'idle', 'waiting');
+  start(first);
+  const self = { memberId: a.leadId, actorId: a.leadId };
+  const { activity } = write('updateMember', { ...self, activity: 'coordinate' });
+  check('waiting', 'working', 'waiting', 'working', 'idle', 'waiting');
+  assert.equal(status(p.leadId).capacity.active, 1);
+  assert.equal(write('updateMember', { ...self, activity: 'finish', activityId: activity.id }).status, 'waiting');
+  submit(first);
+  write('reviewPack', { packId: first.id, actorId: a.leadId, accept: true });
+  check('waiting', 'sleeping', 'waiting', 'sleeping', 'idle', 'waiting');
+  assert.equal(status(x.id).dispatch[0].packId, other.id);
+  assert.equal(status(p.leadId).capacity.active, 0);
+  start(other);
+  submit(other);
+  write('reviewPack', { packId: other.id, actorId: b.leadId, accept: true });
+  check('sleeping', 'sleeping', 'sleeping', 'sleeping', 'idle', 'sleeping');
+  assert.deepEqual(new Set(status(a.leadId).roles.items.flatMap((r) => r.freeIds)), new Set([m.id, n.id]));
+});
+
+test('只有协调、汇报或已移交的执行记录也算工作，单纯建档和改资料不算', (t) => {
+  const { db, a, m, n, x, write, status, assign, start, projectId } = team(t);
+  const current = (memberId) => status(memberId).members.items.find((r) => r.id === memberId).status;
+  const self = { memberId: a.leadId, actorId: a.leadId };
+  const { activity } = write('updateMember', { ...self, activity: 'coordinate', note: '核对接口' });
+  assert.equal(current(a.leadId), 'working');
+  assert.equal(write('updateMember', { ...self, activity: 'finish', activityId: activity.id }).status, 'sleeping');
+  assert.equal(current(a.leadId), 'sleeping');
+  write('report', { fromId: x.id, text: '已核对交付清单' });
+  assert.equal(current(x.id), 'sleeping');
+  assert.equal(write('updateMember', { memberId: x.id, status: 'idle' }).status, 'sleeping');
+  write('updateMember', { memberId: n.id, role: '开始协调', sessionId: 'new-session' });
+  const job = assign(n, '开始验收「地图」');
+  write('updatePack', { packId: job.id, assigneeId: m.id });
+  assert.equal(current(n.id), 'idle');
+  start(job);
+  write('blockPack', { packId: job.id, reason: '缺少资源' });
+  write('updatePack', { packId: job.id, assigneeId: n.id });
+  assert.equal(current(m.id), 'sleeping');
+  assert.equal(current(n.id), 'waiting');
+  const projected = db.call('snapshot', { projectId, executionOnly: true });
+  assert.deepEqual(projected.members, db.call('snapshot', { projectId }).members);
+});
+
 test('验收登记由本人发起，进展、暂停、退回和新版复验都同步到成员与调度', (t) => {
   const { db, write, projectId, p, b, m, x, status, diff, assign, start, submit } = team(t);
   const self = { memberId: m.id, actorId: m.id };
@@ -106,8 +162,9 @@ test('验收登记由本人发起，进展、暂停、退回和新版复验都�
   start(w);
   submit(w);
   const pending = status(m.id);
-  assert.equal(pending.members.items[0].status, 'sleeping');
-  assert.ok(pending.roles.items[0].freeIds.includes(m.id));
+  assert.equal(pending.members.items[0].status, 'waiting');
+  assert.ok(!pending.roles.items[0].freeIds.includes(m.id));
+  assert.equal(pending.capacity.active, 0);
   assert.match(pending.review.onStart, /updateMember/);
   assert.equal(pending.review.items[0].inProgress, undefined);
   const original = status(b.leadId);
@@ -134,7 +191,7 @@ test('验收登记由本人发起，进展、暂停、退回和新版复验都�
   assert.match(status(m.id).held.items[0].reason, /已登记/);
   assert.equal(status(p.leadId).dispatch.length, 0);
   assert.throws(() => sync('finish', { activityId }), /reviewPack/);
-  assert.equal(sync('pause', { activityId }).status, 'sleeping');
+  assert.equal(sync('pause', { activityId }).status, 'waiting');
   assert.equal(status(m.id).dispatch[0].packId, next.id);
   assert.equal(sync('review', v1).activity.revision, 1);
   assert.throws(() => sync('pause', { activityId }), /已结束/);
@@ -142,7 +199,7 @@ test('验收登记由本人发起，进展、暂停、退回和新版复验都�
   assert.throws(() => invoke(db, 'reviewPack', { ...decision, expectedRevision: 2 }), /expectedRevision|版本/);
   assert.equal(status(m.id).activities.total, 1);
   assert.equal(invoke(db, 'reviewPack', decision).status, 'rework');
-  assert.equal(status(m.id).members.items[0].status, 'sleeping');
+  assert.equal(status(m.id).members.items[0].status, 'waiting');
   start(w);
   submit(w);
   assert.throws(() => sync('review', v1), /expectedRevision/);
@@ -223,8 +280,26 @@ test('工作同步超时后无心跳释放名额，增量可感知，原任务�
   assert.throws(() => invoke(db, 'updateMember', { ...self, activity: 'progress', activityId: activity.id, note: '过期' }), /已结束/);
   const newWork = invoke(db, 'updateMember', { ...self, activity: 'report', note: '合并检查结果' });
   assert.equal(newWork.activity.label, '整理汇报');
+  assert.match(newWork.reportHint, /report.*1–2 句.*60 字/);
   invoke(db, 'updateMember', { ...self, activity: 'finish', activityId: newWork.activity.id });
   assert.equal(status(p.leadId).capacity.active, 0);
+});
+
+test('项目汇报只给发送人写法提示，保留原文和紧急等级', (t) => {
+  const { db, p, projectId } = team(t);
+  const send = (text, level = 'normal') => invoke(db, 'report', { actorId: p.leadId, fromId: p.leadId, text, level });
+  assert.equal(send('港口场景已通过验收。接下来检查任务系统。').reportHint, undefined);
+  assert.equal(send('📦'.repeat(60)).reportHint, undefined);
+  assert.match(send('已合并。已打包。已发布。').reportHint, /无需重发/);
+  const text = '旧存档无法恢复，暂停发布。' + '详细验证记录'.repeat(15);
+  const sent = send(text, 'urgent');
+  assert.match(sent.reportHint, /无需重发/);
+  const rows = invoke(db, 'snapshot', { projectId, view: 'reports' }).items;
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].text, text);
+  assert.equal(rows[0].reportHint, undefined);
+  assert.equal(rows[0].level, 'urgent');
+  assert.equal(rows[0].toId, null);
 });
 
 test('进度摘要只提醒过长备注，原文、阶段交接和验收登记保持完整', (t) => {
@@ -466,7 +541,7 @@ test('架构组交付里程碑审查报告，验收报告不自动关闭研发�
 });
 
 test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不改变标题或绑定', (t) => {
-  const { db, p, projectId, b, m, write, status, assign } = team(t);
+  const { db, p, projectId, a, b, m, write, status, assign } = team(t);
   const second = write('createMember', { departmentId: b.id, name: '甲', role: '设计师' });
   const view = (args = {}) => invoke(db, 'snapshot', { projectId, view: 'team', ...args }).members.items;
   const all = view();
@@ -477,7 +552,8 @@ test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不�
   assert.deepEqual(view({ offset: all.length - 1, limit: 1 }), [duplicate]);
   assert.deepEqual(view({ memberId: second.id }), [duplicate]);
   assign(m, '本周临时任务');
-  assert.deepEqual(view(), all);
+  const assigned = new Set([m.id, a.leadId, p.leadId]);
+  assert.deepEqual(view(), all.map((member) => assigned.has(member.id) ? { ...member, status: 'waiting' } : member));
   assert.equal(view({ memberId: m.id })[0].sessionId, m.sessionId);
   assert.ok(!JSON.stringify(status(p.leadId)).includes('suggestedThreadTitle'));
   write('updateProject', { projectId, name: '星河' });
@@ -519,7 +595,7 @@ test('部门人数独立于并发上限，调度按人去重、优先已绑定�
     state.dispatch.slice(0, 2).map((i) => i.packId),
     [one.id, three.id],
   );
-  assert.equal(state.dispatch[0].memberStatus, 'sleeping');
+  assert.equal(state.dispatch[0].memberStatus, 'waiting');
   assert.equal(state.dispatch[0].hasSession, true);
   assert.equal(state.dispatch[2].hasSession, false);
   assert.ok(!state.dispatch.some((i) => i.packId === two.id));

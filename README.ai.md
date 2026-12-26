@@ -28,11 +28,13 @@ Codex 会话在桌面应用关闭时也能通过 MCP 读写项目。每位实际
 
 **每个会话通过 MCP 同步自己的工作。** AgentOffice 只根据协作记录更新状态，不读取 Codex 会话。只查状态、等待或接到通知时无需登记。开始实际工作前，按以下方式登记，成功后再继续。
 
+工作结束后按对应流程提交、验收或结束登记。工具自动判断等待中、休眠和空闲，不要额外调用 `updateMember` 手填这些状态。旧项目也无需批量补报。
+
 旧会话的参数提示可能滞后。已核实本指南且确实要开始工作时，按下方示例原生调用 `updateMember`，以返回的 `activity.id` 为准。若客户端拒绝新参数或调用结果不明确，先用 `status` 核对，勿重复提交。已在进行的工作按原流程安全收尾，等空闲后刷新工具清单或重连。不要改写岗位说明、冒用其他成员或重复创建任务来模拟状态。
 
 - 执行已分配的任务用 `startPack`，进展用 `progressPack`，交付用 `submitPack`，受阻用 `blockPack`。已有任务不重复登记。
 - 指定验收人开始检查时用 `updateMember`，传 `activity:"review"`、原任务的 `packId` 和本次 `expectedRevision`。验收通过或退回均由 `reviewPack` 自动结束登记。详见 `guide({"topic":"review"})`。
-- 负责人或主管实际协调多项工作时用 `activity:"coordinate"`，集中整理汇报用 `activity:"report"`。完成后用 `finish`。登记不发送汇报，仍按原规则合并上报。
+- 负责人或主管实际协调多项工作时用 `activity:"coordinate"`，集中整理汇报用 `activity:"report"`。完成后用 `finish`。登记不会发送汇报。合并后用 `report` 上报，写 1–2 句自然的话，建议 60 字以内。先说结果或影响，再说下一步或需要的决定。详见 `guide({"topic":"reporting"})`。
 
 **进度备注是给用户看的。** `progressPack` 和 `updateMember` 的 `note` 用 1–2 句短话，建议 32 字以内。说清完成了什么、接下来做什么。有问题先说对用户的影响。省略任务名、阶段、百分比、文件路径、命令和日志。例如「切换场景仍会卡顿，正在排查原因。」收到 `noteHint` 表示本次已保存，下次写短即可，不要重发。
 
@@ -69,6 +71,8 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 
 ## 读懂状态再决定下一步
 
+`members.items[].status` 与桌面端、`snapshot` 使用相同规则。本人正在执行任务或已登记验收、协调、整理汇报时为 `working`（工作中）。其余成员有未完成任务或待本人验收的交付物时为 `waiting`（等待中）。主管按本部门、项目负责人按全项目判断未完成任务。当前无待办时，有工作记录的为 `sleeping`（休眠），从未开展工作的为 `idle`（空闲）。旧项目按已有记录判断。具体活动看 `activity`，不要把 `registeredStatus` 当作当前状态。
+
 | 字段 | 用法 |
 | --- | --- |
 | `progress.accepted`、`progress.total` | 按执行人归属统计范围内的任务。`acceptedPct` 只计算通过验收的比例。没有任务时为 `null`。 |
@@ -82,7 +86,7 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 | `engineering` | 研发项目的全局视图。核对 `quality` 和 `architecture` 是否已配齐。发现缺口先读 `guide({"topic":"engineering"})`，人员齐备只说明可以安排审查。 |
 | `roles`、`members` | 按 `kind` 区分层级，`hasSession` 表示已记录会话 ID。`freeIds` 只列空闲或休眠且没有未完成任务的一线成员。 |
 | `ready`、`held` | 可申请执行的候选任务及其他任务暂缓执行的原因。多个候选任务可能竞争同一个名额。 |
-| `dispatch` | 本批建议，优先已绑定成员，同等条件下优先返工（`reason="rework"`）。每人至多一项，最多一项高负载。`memberStatus` 可识别休眠成员。用 `packId` 和 `memberId` 核对任务和身份。建议不会预留名额、发送消息或启动作业。 |
+| `dispatch` | 本批建议，优先已绑定成员，同等条件下优先返工（`reason="rework"`）。每人至多一项，最多一项高负载。`memberStatus` 为 `waiting` 也可以获派任务。用 `packId` 和 `memberId` 核对任务和身份。建议不会预留名额、发送消息或启动作业。 |
 | `phase`、`nextPhase`、`resumePhase` | 分阶段任务在任务摘要中给出当前和下一阶段。`resumePhase=true` 表示接续原任务，先核对 `updatedAt` 和当前阶段。暂缓原因看 `held`，操作见 `guide({"topic":"workload"})`。 |
 | `capacity.available`、`capacity.heavy.available` | 项目可新增人数及整机高负载余量。高负载任务同时需要两种名额。检查 `capacity.reason` 和 `capacity.heavy.reason`，以 `startPack` 的实际结果为准。 |
 | `capacity.max`、`mode`、`sampling` | 当前项目的有效人数上限、调节模式和采样摘要。整机人数见 `machineActive`、`machineMax`。自动模式下旧的 `project.maxActive` 仅为兼容字段，按实时 `capacity` 决策。 |
@@ -123,7 +127,7 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 - **发现问题就下派。** 对待验收的任务，由指定验收人用 `reviewPack` 将原任务退回原一线执行人。若验收人是主管，把证据交给该主管。已验收后新发现的缺陷，先查重再合并为可独立复验的修复任务，优先派给原一线成员。其他状态和旧版交接见 `guide({"topic":"review"})`。
 - 复用已有团队、会话和成果。检查 `delegation.needsDelegation`。旧管理者名下的在途任务先安全停手，用 `blockPack` 记录交接并释放名额，再用 `updatePack` 移交原任务，勿重复派工。
 - **负责人统一创建独立 Codex 会话。** 用户已明确要求为本项目现有和后续新增成员创建会话时，直接按需补齐，不逐人、逐部门或逐批再问。先用 `snapshot` 核对团队和已有会话，再由收到用户指令的负责人使用客户端创建所缺的侧栏会话。使用成员名在前的 `suggestedThreadTitle` 命名，绑定真实 ID 并回读。不要用子代理代替。详见 `guide({"topic":"sessions"})`。
-- 每轮调度、交付或收到新指令时检查 `status.dispatch`。逐级安排有名额的原任务，包含已休眠的成员。核对原会话和上次派工结果，避免重复唤醒。混合负载的任务先读 `guide({"topic":"workload"})`，用 `phases` 让互不冲突的轻量阶段并行，高负载阶段分批启动。MCP 本身不会唤醒外部会话。
+- 每轮调度、交付或收到新指令时检查 `status.dispatch`。逐级安排有名额的原任务，包含等待继续的成员。核对原会话和上次派工结果，避免重复唤醒。混合负载的任务先读 `guide({"topic":"workload"})`，用 `phases` 让互不冲突的轻量阶段并行，高负载阶段分批启动。MCP 本身不会唤醒外部会话。
 
 用户授权建组且确需新建时，先明确交付目标，再按职责设部门。下面的示例用 `P` 和 `A` 代表 `createProject` 返回的项目 `id` 和负责人 `leadId`，调用时替换为真实 ID。两次创建都会建立负责人，无需再注册同名主管。
 
@@ -142,7 +146,7 @@ createDepartment {"projectId":"P","actorId":"A","name":"美术部","leadName":"�
 
 ### 建组和复用
 
-项目负责人先查 `snapshot({projectId,view:"team"})`，按职责查重。研发、质量、架构分组独立，每组有主管和至少一名一线成员。主管负责组织、复核和汇总。质量和架构的一线成员只检查、提供证据和建议，不代研发改代码。工程师不能验收自己的成果。按 `sessions` 章节绑定独立会话。人数可以超过并发上限，等待交付期间休眠。
+项目负责人先查 `snapshot({projectId,view:"team"})`，按职责查重。研发、质量、架构分组独立，每组有主管和至少一名一线成员。主管负责组织、复核和汇总。质量和架构的一线成员只检查、提供证据和建议，不代研发改代码。工程师不能验收自己的成果。按 `sessions` 章节绑定独立会话。人数可以超过并发上限，等待交付期间结束本轮调用。
 
 新项目用 `createProject({name,hasDevelopment:true})`。已有项目用 `updateProject({projectId,actorId,hasDevelopment:true})`，不重复创建。部门用 `discipline` 标识职能，研发填 `development`，质量填 `quality`，架构填 `architecture`。按实际职责复用已有测试部或架构评审部门，用 `updateDepartment` 补标，无需改名。一个部门只能承担其中一种职能。
 
@@ -241,9 +245,9 @@ context {"projectId":"P","contextId":"K","version":1}
 
 检查 `status.delegation`、`departments` 和本部门一线成员的授权范围。无人可做就补齐执行岗位和会话，暂时忙就等待名额或报告阻塞。紧密耦合的工作由一名一线成员完整交付，多项成果可独立验收且写入范围不冲突时再并行。
 
-外部协作每人绑定一个独立 Codex 会话，优先沿用原会话，不用子代理代替。把未绑定成员 ID 合并交给收到用户建会话指令的负责人统一补齐，避免每个主管都向用户询问。正常调度时检查 `dispatch`，留意可以恢复执行原任务的休眠成员。只有任务执行人可以申请启动任务。不要同时启动多个高负载任务。
+外部协作每人绑定一个独立 Codex 会话，优先沿用原会话，不用子代理代替。把未绑定成员 ID 合并交给收到用户建会话指令的负责人统一补齐，避免每个主管都向用户询问。正常调度时检查 `dispatch`，留意可以恢复执行原任务的等待中成员。只有任务执行人可以申请启动任务。不要同时启动多个高负载任务。
 
-用自己的 `memberId` 调用 `status` 查询本部门，保存 `cursor`。先处理紧急汇报与待验收工作，再检查依赖、`roles`、`freeIds` 和剩余名额。优先复用具备相应能力的空闲成员。同一工种可以有多名员工，按完整交付物并行分工。
+用自己的 `memberId` 调用 `status` 查询本部门，保存 `cursor`。先处理紧急汇报与待验收工作，再检查依赖、`roles`、`freeIds` 和剩余名额。分配新任务时，优先从 `freeIds` 中选择具备相应能力的空闲或休眠成员。同一工种可以有多名员工，按完整交付物并行分工。
 
 下例中 `P` 为项目 ID，`D` 为部门 ID，`B` 为主管自己的成员 ID。新成员的 `id` 用于替换 `C`，创建任务后保留返回的任务 `id`。实际调用前请替换所有占位符并查重。
 
@@ -394,7 +398,12 @@ reviewPack {"packId":"W","actorId":"B","expectedRevision":2,"accept":true,"feedb
 - `important` 用于影响交付的问题或需要上级决定的事项。
 - `urgent` 仅用于必须立即处理的风险。优先展示不保证对方会话自动启动。
 
-先合并重复问题，再用「已验收成果、受阻原因及影响、下一步、需要谁决定什么」汇报。处理完收件箱内容后，用 `readReports({projectId, actorId, ids})` 批量标记对应报告 ID。不要提前清空未处理事项。
+**像当面汇报一样写 `text`。** 合并重复事项，用 1–2 句自然的话，建议 60 字以内。第一句说结果，有问题先说影响。需要跟进时再说下一步，或请谁决定什么。只保留影响判断的数字，省略人员名单、会话绑定、内部字段（如 `staffed`）、命令和日志。检查证据放在任务的 `output` 或 `feedback` 里。
+
+- 进展示例「质量组和架构组已就位，原有三个组继续开发。」
+- 风险示例「旧存档仍无法恢复，今天的版本暂不能发布。工程师正在修复，之后由质量组复验。」
+
+登记整理汇报时，`reportHint` 会提示写法。提交 `report` 后如收到 `reportHint`，说明本次已保存，下次调整即可，不要重发。处理完收件箱内容后，用 `readReports({projectId, actorId, ids})` 批量标记对应报告 ID。不要提前清空未处理事项。
 
 ## 托管交付
 

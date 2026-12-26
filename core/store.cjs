@@ -14,6 +14,16 @@ const activityLabels = { review: '验收中', coordinate: '协调中', report: '
 const activityKinds = [...Object.keys(activityLabels), 'progress', 'pause', 'finish'];
 // Coordination is visible on the organization chart without using a worker slot.
 const usesSlot = (m) => m.status === 'working' && (!m.activity || m.kind === 'worker');
+// These actions survive only in the event log after a transfer or an activity ends.
+// Creating a role, binding a session and merely receiving a task are not work.
+function recordedWork({ text, packId }) {
+  if (packId) {
+    if (/^(?:分配|调整)任务「/.test(text)) return false;
+    return /(?:开始执行|开始返工|恢复执行|继续执行|开始验收)「|^「.*」第 \d+ 版(?:通过验收|退回)/.test(text);
+  }
+  if (/^(?:创建|更新|新增)(?:项目|部门|成员)「/.test(text)) return false;
+  return /(?:开始|完成|暂停)(?:协调|整理汇报)(?: · |$)|开始工作$/.test(text);
+}
 const phases = {
   analysis: '只读分析', development: '开发', check: '轻量自检', build: '构建',
   verify: '高负载验证', benchmark: '性能基准测试', report: '整理结果',
@@ -549,6 +559,53 @@ class Store {
   #hasActivities() {
     return !this.readOnly || !!this.#sql("SELECT 1 FROM sqlite_master WHERE name='memberActivities'").get();
   }
+  // Derive presence from the full project before filtering by department or member.
+  // Keep the persisted status for slot accounting and older clients. Never write on read.
+  #resolveMembers(projectId, members, snapshot, executionOnly = false) {
+    const team = snapshot?.members ?? this.#all('SELECT id,departmentId,kind FROM members WHERE projectId=?', projectId);
+    const packs = snapshot?.packs ?? this.#all('SELECT assigneeId,reviewerId,status FROM packs WHERE projectId=?', projectId);
+    const department = new Map(team.map((m) => [m.id, m.departmentId]));
+    const leads = new Map(team.filter((m) => m.kind === 'lead').map((m) => [m.departmentId, m.id]));
+    const owner = team.find((m) => m.kind === 'project').id;
+    const running = new Set(), pending = new Set(), worked = new Set();
+    for (const pack of packs) {
+      const { assigneeId, reviewerId, status } = pack;
+      // Managers wait for the same deliveries counted by their progress cards.
+      const scope = status === 'done' ? worked : pending;
+      scope.add(assigneeId).add(leads.get(department.get(assigneeId))).add(owner);
+      if (status === 'working') running.add(assigneeId);
+      if (status === 'review') pending.add(reviewerId);
+      if (status === 'done' || status === 'rework') worked.add(reviewerId);
+    }
+    const unknown = new Map();
+    for (const m of members) {
+      if (m.status === 'working' || running.has(m.id)) m.status = 'working';
+      else if (pending.has(m.id)) m.status = 'waiting';
+      else if (worked.has(m.id)) m.status = 'sleeping';
+      else {
+        m.status = 'idle';
+        unknown.set(m.id, m);
+      }
+    }
+    if (!unknown.size) return;
+    const history = executionOnly ? null : snapshot;
+    const markWorked = (id) => {
+      if (unknown.has(id)) {
+        unknown.get(id).status = 'sleeping';
+        unknown.delete(id);
+      }
+    };
+    const reports = history?.reports ?? this.#all('SELECT DISTINCT fromId FROM reports WHERE projectId=?', projectId);
+    for (const r of reports) markWorked(r.fromId);
+    if (!unknown.size) return;
+    const events = history?.events ?? this.#sql(
+      'SELECT memberId,packId,text FROM events WHERE projectId=? AND memberId IS NOT NULL ORDER BY rowid DESC',
+    ).iterate(projectId);
+    for (const e of events) {
+      if (unknown.has(e.memberId) && recordedWork(e)) markWorked(e.memberId);
+      if (!unknown.size) break;
+    }
+  }
   #activeCount(projectId = null, exceptId = '') {
     const filter = " FROM members WHERE (? IS NULL OR projectId=?) AND id<>? AND ";
     const args = [projectId, projectId, exceptId];
@@ -691,6 +748,7 @@ class Store {
           if (pack.status === 'review' && reviews.has(pack.id)) pack.reviewing = true;
         }
       }
+      this.#resolveMembers(project.id, snapshot.members, snapshot, executionOnly);
       if (a.includeLimits === true) snapshot.limits = this.#limits();
       if (executionOnly || a.includeContext || a.contextIndex) {
         // Older databases gain the view when the next writable MCP client connects.
@@ -793,8 +851,12 @@ class Store {
       this.#log(p.id, note + '「' + obj.name + '」', obj.leadId);
       return this.#save(isRoot ? 'projects' : 'departments', obj, true);
     }
-    if (op === 'updateMember' && has(a, 'activity')) return this.#syncActivity(a, actor);
-    if (op === 'createMember' || op === 'updateMember') return this.#member(op, a, actor);
+    if (op === 'createMember') return this.#member(op, a, actor);
+    if (op === 'updateMember') {
+      const member = has(a, 'activity') ? this.#syncActivity(a, actor) : this.#member(op, a, actor);
+      if (member.status !== 'working') this.#resolveMembers(member.projectId, [member]);
+      return member;
+    }
     if (op === 'createPack' || op === 'updatePack') return this.#pack(op, a, actor);
     if (['startPack', 'progressPack', 'blockPack', 'submitPack', 'reviewPack'].includes(op))
       return this.#transition(op, a, actor);
@@ -1073,7 +1135,8 @@ class Store {
     const effortNote = create
       ? ' · 建议推理强度 ' + m.effort
       : previousEffort !== m.effort ? ' · 建议推理强度 ' + previousEffort + ' → ' + m.effort : '';
-    this.#log(p.id, (create ? '新增成员' : '更新成员') + '「' + m.name + '」 · ' + m.role + effortNote, m.id);
+    const event = (create ? '新增成员' : '更新成员') + '「' + m.name + '」 · ' + m.role + effortNote;
+    this.#log(p.id, a.status === 'working' ? m.name + '开始工作' : event, m.id);
     return this.#showActivity(m, activity);
   }
   #dependencies(p, ids, id) {
@@ -1319,9 +1382,9 @@ class Store {
         (accept ? '通过验收' : m.kind === 'worker' ? '退回给「' + m.name + '」修改' : '退回，待移交一线成员修改') +
         (w.feedback ? ' · ' + w.feedback : '');
       const other = this.#sql(
-        "SELECT status FROM packs WHERE assigneeId=? AND id<>? AND status IN ('working','review','blocked') ORDER BY status='working' DESC LIMIT 1",
+        "SELECT status FROM packs WHERE assigneeId=? AND id<>? AND status<>'done' ORDER BY status='working' DESC LIMIT 1",
       ).get(m.id, w.id);
-      m.status = other?.status === 'working' ? 'working' : !accept ? 'idle' : other ? 'waiting' : 'sleeping';
+      m.status = other?.status === 'working' ? 'working' : !accept || other ? 'waiting' : 'sleeping';
     } else {
       check(w.status === 'working', '请先开始执行任务，再更新任务状态');
       if (op === 'progressPack') {

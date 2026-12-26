@@ -261,18 +261,22 @@ function progressPreview(note, p) {
       break;
     }
   }
+  return shortExcerpt(text, 32, fallback);
+}
+
+// Show consecutive sentences from the original. Do not rewrite the author's conclusions.
+export function shortExcerpt(text, limit, fallback = '') {
   let preview = '';
   let count = 0;
   for (const { segment } of sentences.segment(text)) {
     if (!segment.trim()) continue;
-    if (Array.from(preview + segment.trimEnd()).length > 32) break;
+    if (Array.from(preview + segment.trimEnd()).length > limit) break;
     preview += segment;
     if (++count === 2) break;
   }
   if (preview) return preview.trim();
   if (fallback) return fallback;
-  // A legacy note can be one long sentence with no phase to fall back on.
-  const start = Array.from(text).slice(0, 31).join('');
+  const start = Array.from(text).slice(0, limit - 1).join('');
   const clause = start.replace(/[，；][^，；]*$/u, '');
   return (clause.length >= 8 ? clause : start) + '…';
 }

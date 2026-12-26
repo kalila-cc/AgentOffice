@@ -144,7 +144,47 @@ async function verifyTheme(p, theme) {
   assert.deepEqual(info, { theme, saved: theme, iconRight: dark, centered: true, fits: true });
 }
 
-async function verifyAccent(p, mode, width) {
+// A filter can be present but translate the whole backdrop if its map has
+// zero size. Compare a grid through the real card with and without refraction.
+async function verifyLightLens(app, p) {
+  const card = p.locator('.root-employee');
+  const warp = p.locator('#role-lens feDisplacementMap');
+  const scale = await warp.getAttribute('scale');
+  const sheet = await p.addStyleTag({ content: `
+    .map-area { background: repeating-linear-gradient(0deg, transparent 0 11px, #237 11px 13px),
+      repeating-linear-gradient(90deg, #fff 0 11px, #a42 11px 13px) !important; }
+    .root-employee { background: transparent !important; transition: none !important; }
+    .root-employee > * { visibility: hidden; }
+  ` });
+  try {
+    const capture = async () => (await card.screenshot({ scale: 'css' })).toString('base64');
+    const bent = await capture();
+    await warp.evaluate((el) => el.setAttribute('scale', '0'));
+    const flat = await capture();
+    const delta = await app.evaluate(({ nativeImage }, pair) => {
+      const [a, b] = pair.map((s) => nativeImage.createFromBuffer(Buffer.from(s, 'base64')));
+      const { width, height } = a.getSize();
+      const first = a.toBitmap(), second = b.toBitmap();
+      const changed = { center: 0, rim: 0 };
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const i = 4 * (y * width + x) + 1;
+          if (Math.abs(first[i] - second[i]) < 24) continue;
+          const inside = Math.min(x / width, y / height, 1 - x / width, 1 - y / height) > 0.2;
+          changed[inside ? 'center' : 'rim']++;
+        }
+      }
+      return changed;
+    }, [bent, flat]);
+    assert.ok(delta.rim > 20, 'Light glass should refract the background near the rim');
+    assert.equal(delta.center, 0, 'The center of the card should stay flat');
+  } finally {
+    await warp.evaluate((el, value) => el.setAttribute('scale', value), scale);
+    await sheet.evaluate((el) => el.remove());
+  }
+}
+
+async function verifyAccent(app, p, mode, width) {
   const trigger = p.getByRole('button', { name: '主题色', exact: true });
   const panel = p.locator('#accent-panel');
   await trigger.click();
@@ -153,8 +193,25 @@ async function verifyAccent(p, mode, width) {
   assert.ok(box.x >= 0 && box.y >= 38 && box.x + box.width <= width, 'Palette must stay inside the window');
   const current = () => p.evaluate(() => document.documentElement.dataset.accent);
   assert.equal(await current(), 'gold');
+  const glass = panel.getByRole('switch', { name: '角色卡片液态玻璃' });
+  const allowed = await glass.isEnabled();
+  const material = () => p.locator('.root-employee').evaluate((el) => getComputedStyle(el).backdropFilter);
+  const bounds = () => p.locator('.tree .member').evaluateAll((cards) =>
+    cards.map((el) => el.getBoundingClientRect().toJSON()));
+  assert.equal(await glass.getAttribute('aria-checked'), String(allowed));
+  assert.equal(await p.locator('.tree .role-glass').count(), await p.locator('.tree .member').count());
   if (process.env.AGENTOFFICE_SCREENSHOTS && width === 1510)
     await p.screenshot({ path: path.join(root, 'work', 'palette-' + mode + '.png') });
+  if (allowed) {
+    const filter = await material();
+    assert.match(filter, /blur/);
+    assert.equal(filter.includes('#role-lens'), mode === 'light');
+    assert.equal(await p.locator('#role-lens feDisplacementMap').count(), 1);
+    const before = await bounds();
+    await glass.press('Space');
+    assert.deepEqual(await bounds(), before, 'Switching the card material must not resize the chart');
+  }
+  assert.equal(await material(), 'none');
   const presets = panel.locator('.accent-option');
   assert.equal(await presets.count(), 6);
   const fills = new Set();
@@ -193,8 +250,29 @@ async function verifyAccent(p, mode, width) {
   }
   await panel.getByText('恢复默认').click();
   assert.equal(await current(), 'gold');
+  if (allowed) {
+    assert.equal(await p.evaluate(() => JSON.parse(localStorage.getItem('office-accent')).glass), false);
+    await glass.click();
+    assert.match(await material(), /blur/);
+  }
   await p.keyboard.press('Escape');
   await panel.waitFor({ state: 'hidden' });
+  const followsPointer = await p.evaluate(() => matchMedia('(hover: hover) and (prefers-reduced-motion: no-preference)').matches);
+  if (allowed && followsPointer) {
+    const card = p.locator('.root-employee');
+    await card.hover();
+    const rect = await card.boundingBox();
+    for (const direction of [-1, 1]) {
+      await p.mouse.move(rect.x + rect.width * (0.5 + direction * 0.3), rect.y + rect.height / 2, { steps: 3 });
+      await p.waitForFunction((sign) => {
+        const style = getComputedStyle(document.querySelector('.root-employee .lens-glint'));
+        return style.pointerEvents === 'none' && style.opacity === '1' && new DOMMatrixReadOnly(style.transform).m41 * sign > 10;
+      }, direction, { timeout: 2500 });
+    }
+    assert.deepEqual(await card.boundingBox(), rect);
+    await p.locator('.pagehead h1').hover();
+  }
+  if (allowed && mode === 'light' && width === 1510) await verifyLightLens(app, p);
 }
 
 // A centered flex box can still put the visible Chinese glyphs above the icon.
@@ -226,6 +304,20 @@ async function verifyWaitingLabel(app, p) {
   assert.ok(offset <= 1, 'Hourglass and label differ by ' + offset + ' px');
 }
 
+// Check actual progress, including layers mounted later in the inspector or a new view.
+async function verifySweepSync(p) {
+  await p.waitForFunction(() => {
+    const layers = [...document.querySelectorAll('.work-sheen')];
+    return layers.length > 1 && layers.every((layer) => {
+      const anim = layer.getAnimations({ subtree: true }).find((a) => a.animationName === 'work-sweep');
+      if (anim?.playState !== 'running' || anim.startTime === null) return false;
+      const { progress, duration } = anim.effect.getComputedTiming();
+      const expected = (document.timeline.currentTime % duration) / duration;
+      return Math.abs(progress - expected) < 0.00001;
+    });
+  });
+}
+
 async function verifySweep(card, view) {
   const sheen = card.locator(':scope > .work-sheen');
   const sweep = await sheen.evaluate((layer) => {
@@ -243,20 +335,21 @@ async function verifySweep(card, view) {
   assert.deepEqual(sweep, {
     transparent: true, neutral: true, hidden: 'true', events: 'none', overflow: 'clip', behind: true, loops: true,
   });
-  const positions = await sheen.evaluate(async (layer) => {
+  const { positions, startTime } = await sheen.evaluate(async (layer) => {
     const anim = layer.getAnimations({ subtree: true })[0];
-    const { duration, delay } = anim.effect.getTiming();
+    const { startTime } = anim;
+    const { duration } = anim.effect.getTiming();
     anim.pause();
     await anim.ready;
-    // Seek in the second cycle to account for the per-member negative delay.
-    return [0, 0.42, 0.85, 0.3].map((phase) => {
-      anim.currentTime = delay + duration * (1 + phase);
+    const positions = [0, 0.42, 0.85, 0.3].map((phase) => {
+      anim.currentTime = duration * phase;
       const band = getComputedStyle(layer, '::before');
       if (phase === 0.85 && band.opacity !== '0') throw Error('Reflection visible between sweeps');
       if (phase === 0.3 && Number(band.opacity) !== 0.4) throw Error('Unexpected reflection strength during sweep');
       const matrix = new DOMMatrixReadOnly(band.transform);
       return matrix.m41 / layer.clientWidth;
     });
+    return { positions, startTime };
   });
   const [start, right, end, middle] = positions;
   assert.ok(start < -1 && right > 0 && end > 1 && Math.abs(middle) < 0.2, view);
@@ -264,7 +357,9 @@ async function verifySweep(card, view) {
     const theme = await card.evaluate((el) => el.ownerDocument.documentElement.dataset.theme);
     await card.screenshot({ path: path.join(root, 'work', 'sheen-' + view + '-' + theme + '.png') });
   }
-  await sheen.evaluate((layer) => layer.getAnimations({ subtree: true })[0].play());
+  await sheen.evaluate((layer, start) => {
+    layer.getAnimations({ subtree: true })[0].startTime = start;
+  }, startTime);
 }
 
 async function verifyMemberActivity(app, p, worker) {
@@ -299,6 +394,7 @@ async function verifyMemberActivity(app, p, worker) {
   const activeCount = cards.filter((c) => c.text === '工作中').length;
   assert.equal(await p.locator('.tree .work-sheen').count(), activeCount);
   assert.equal(await p.locator('.member:not(:has(.s-working)) .work-sheen').count(), 0);
+  await verifySweepSync(p);
   await verifySweep(worker, 'card');
   assert.ok(cards.some((c) => c.text === '工作中') && cards.some((c) => c.text === '等待中'));
   const working = await worker.evaluate((el) => ({
@@ -310,15 +406,8 @@ async function verifyMemberActivity(app, p, worker) {
   assert.equal(working.label, working.bars);
   assert.equal(working.dot, working.task);
   assert.notEqual(working.label, working.task);
-  const sleep = await p.locator('.tree .member:has(.s-sleeping)').first().evaluate((el) => ({
-    label: getComputedStyle(el.querySelector('.s-sleeping')).color,
-    icon: getComputedStyle(el.querySelector('.s-sleeping svg')).color,
-    dot: getComputedStyle(el.querySelector('.dot')).backgroundColor,
-  }));
-  assert.equal(sleep.label, sleep.icon);
-  assert.equal(sleep.label, sleep.dot);
-  const [red, green, blue] = sleep.label.match(/\d+/g).map(Number);
-  assert.ok(blue > red && red > green, 'Sleeping should be purple');
+  // Every remaining member in the demo has an open personal or team task.
+  assert.equal(cards.length, await p.locator('.tree .member').count());
   const sand = await p.locator('.tree .hourglass').first().evaluate((el) =>
     el.getAnimations({ subtree: true }).map((a) => a.effect.getTiming().duration),
   );
@@ -335,11 +424,13 @@ async function verifyMemberActivity(app, p, worker) {
   assert.equal(await p.locator('.tree .member-activity:not([aria-hidden="true"])').count(), 0);
   await worker.click();
   await p.locator('.inspector .work-bars').waitFor();
+  await verifySweepSync(p);
   await verifySweep(p.locator('.inspector .boxlink:has(.s-working)').first(), 'detail');
   assert.equal(await p.locator('.inspector .boxlink .member-activity').count(), 0);
   await p.getByRole('button', { name: '成员列表', exact: true }).click();
   const rows = await readActivity('.listrow .member-activity');
   assert.equal(await p.locator('.listrow .work-sheen').count(), activeCount);
+  await verifySweepSync(p);
   assert.equal(rows.length, cards.length);
   assert.ok(rows.every((row) => row.fits));
   await p.locator('.listrow').filter({ has: p.locator('.hourglass') }).first().click();
@@ -677,7 +768,7 @@ async function verifyViews(app, p) {
         });
       await verifyCardHover(boss, boss.locator('.member'));
       await p.locator('.pagehead h1').hover();
-      if (!only) await verifyAccent(p, mode, w);
+      if (!only) await verifyAccent(app, p, mode, w);
       await pressRole(p, worker);
       assert.equal(await worker.getAttribute('aria-pressed'), 'true');
     }
@@ -698,7 +789,7 @@ async function verifyViews(app, p) {
       for (const mode of ['light', 'dark']) {
         await p.getByRole('switch', { name: '深色模式' }).click();
         await verifyTheme(p, mode);
-        await verifyAccent(p, mode, w);
+        await verifyAccent(app, p, mode, w);
       }
       await p.getByTitle('返回项目概览').click();
     }
@@ -713,9 +804,11 @@ async function verifyViews(app, p) {
         await p.locator('.lane-working .task').first().waitFor();
         assert.equal(await p.locator('.task .work-sheen').count(), count);
         assert.equal(await p.locator('.lane:not(.lane-working) .work-sheen').count(), 0);
+        await verifySweepSync(p);
         await verifySweep(p.locator('.lane-working .task').first(), 'board');
         await p.getByRole('button', { name: '列表', exact: true }).click();
         assert.equal(await p.locator('.packrow .work-sheen').count(), count);
+        await verifySweepSync(p);
         await p.getByRole('button', { name: '看板', exact: true }).click();
         await changePage('组织架构');
         await p.emulateMedia({ reducedMotion: null });
@@ -736,11 +829,16 @@ async function verifyViews(app, p) {
       env: { ...process.env, CODEX_HOME: codexHome, AGENTOFFICE_DB: db },
       timeout: 20000,
     });
-  let staged;
+  let staged, leadId;
+  const firstLines = '质量组和架构组已就位。原有三个组继续开发。';
+  const originalReport = firstLines + '已核对所有会话绑定，两组均为 staffed，未绑定 0。详细检查记录已附在各自的任务中。';
   if (only === 'sync') {
     const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
     try {
-      const projectId = s.call('createProject', { name: '验收同步' }).id;
+      const project = s.call('createProject', { name: '验收同步' });
+      const projectId = project.id;
+      leadId = project.leadId;
+      s.call('report', { fromId: leadId, text: originalReport });
       const dev = s.call('createDepartment', { projectId, name: '研发组' });
       const qa = s.call('createDepartment', { projectId, name: '质量组' });
       const worker = s.call('createMember', { departmentId: dev.id, name: '小雨', role: '工程师' });
@@ -787,8 +885,15 @@ async function verifyViews(app, p) {
       const card = p.locator('.twig .member').filter({ hasText: '青栀' });
       const detail = p.getByTestId('member-activity');
       const wait = { timeout: 6500 };
-      await card.locator('.s-sleeping').waitFor(wait);
+      await card.locator('.s-waiting').waitFor(wait);
+      await p.locator('.root-employee .s-waiting').waitFor(wait);
       assert.equal(await card.locator('.work-sheen').count(), 0);
+      const report = p.locator('.inspector .panel-note').filter({ hasText: firstLines });
+      assert.equal(await report.locator('p').textContent(), firstLines);
+      await report.getByRole('button', { name: '展开全文' }).click();
+      assert.equal(await report.locator('p').textContent(), originalReport);
+      await report.getByRole('button', { name: '收起' }).click();
+      assert.equal(await report.locator('p').textContent(), firstLines);
       await card.click();
       await p.getByText('待此成员验收').waitFor();
       await p.locator('.inspector').getByText('建议推理强度', { exact: true }).waitFor();
@@ -815,7 +920,7 @@ async function verifyViews(app, p) {
         await verifyViewer(p);
         if (process.env.AGENTOFFICE_SCREENSHOTS)
           await p.screenshot({ path: path.join(root, 'work', 'sync.png') });
-        await card.locator('.s-sleeping').waitFor(wait);
+        await card.locator('.s-waiting').waitFor(wait);
         assert.equal(await p.locator('.work-sheen').count(), 0);
         await detail.waitFor({ state: 'hidden' });
         await p.getByText('待此成员验收').waitFor();
@@ -830,9 +935,27 @@ async function verifyViews(app, p) {
         await p.getByText('正在检查第 1 版').waitFor();
         invoke(s, 'reviewPack', { actorId, packId, expectedRevision, accept: true });
         await card.locator('.s-sleeping').waitFor(wait);
+        await p.locator('.root-employee .s-sleeping').waitFor(wait);
+        assert.equal(await p.locator('.tree .member .s-sleeping').count(), 4);
+        assert.equal(await p.locator('.tree .member .s-idle').count(), 1);
+        const sleep = await card.evaluate((el) => ({
+          label: getComputedStyle(el.querySelector('.s-sleeping')).color,
+          icon: getComputedStyle(el.querySelector('.s-sleeping svg')).color,
+          dot: getComputedStyle(el.querySelector('.dot')).backgroundColor,
+        }));
+        assert.equal(sleep.label, sleep.icon);
+        assert.equal(sleep.label, sleep.dot);
+        const [red, green, blue] = sleep.label.match(/\d+/g).map(Number);
+        assert.ok(blue > red && red > green, 'Sleeping should be purple');
         await card.click();
+        await p.locator('.inspector .s-sleeping').waitFor();
         await detail.waitFor({ state: 'hidden' });
         assert.equal(await p.getByText('待此成员验收').count(), 0);
+        await visit('汇报收件箱');
+        assert.equal(await p.locator('.report-text p').textContent(), originalReport);
+        s.call('report', { fromId: leadId, text: originalReport, level: 'urgent' });
+        await visit('组织架构');
+        await p.locator('.inspector .panel-note').getByText(originalReport, { exact: true }).waitFor(wait);
       } finally { s.close(); }
     } else if (only === 'phases') {
       await p.locator('.member').filter({ hasText: '小雨' }).getByText(/待继续.*54%/).waitFor();

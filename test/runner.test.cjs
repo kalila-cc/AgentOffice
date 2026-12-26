@@ -195,7 +195,8 @@ test('托管任务准备指令后规范变化，不按旧版启动或占用名�
   await assert.rejects(f.runner.run(f.packId, f.cwd), /共享上下文已变更/);
   assert.equal(starts, 0);
   assert.equal(f.get().status, 'todo');
-  assert.equal(original('snapshot', { projectId }).members.find((m) => m.id === f.member.id).status, 'idle');
+  assert.equal(original('snapshot', { projectId }).members.find((m) => m.id === f.member.id).status, 'waiting');
+  assert.equal(original('getLimits', { projectId }).project.active, 0);
 });
 
 test('single authorized work package reaches review, resumes its worker after rework, enforces folder identity', async (t) => {

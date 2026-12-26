@@ -12,7 +12,10 @@ const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
 const noteGuide = '给用户看，用 1–2 句短话，建议 32 字以内。只写成果和下一步，有问题先说影响。省略阶段、百分比、命令和日志。';
+const reportGuide = '用 1–2 句自然的话，建议 60 字以内。先说结果或问题的影响，再说下一步或需要谁做什么。省略人员名单、会话绑定、内部字段和日志。';
 const sentences = new Intl.Segmenter('zh-CN', { granularity: 'sentence' });
+const tooLong = (value, limit) =>
+  Array.from(value).length > limit || Array.from(sentences.segment(value)).filter((s) => s.segment.trim()).length > 2;
 const bool = { type: 'boolean' };
 const ids = { type: 'array', items: id, uniqueItems: true };
 const choice = (...options) => ({ type: 'string', enum: options });
@@ -113,7 +116,7 @@ add(
 );
 add(
   'status',
-  '按 memberId 查进度、上下文与验收。activities 是本人登记的验收、协调和汇报整理，review.onStart 说明如何开始验收。使用实时 capacity 判断并行人数和高负载余量，sampling 提供采样摘要。管理者先看 delegation，核对 checkEffort 后按 dispatch 的 thinking 派工。研发项目全局看 engineering，按同名指南补齐质量组和架构组。按 departments 和 dispatch 选一线成员，含休眠成员。ready 是候选，held 给出暂缓原因。phase 表示当前阶段，resumePhase 提示继续原任务。可传 departmentId。每类默认 8 条，保存 cursor。',
+  '按 memberId 查进度、上下文与验收。activities 是本人登记的验收、协调和汇报整理，review.onStart 说明如何开始验收。使用实时 capacity 判断并行人数和高负载余量，sampling 提供采样摘要。管理者先看 delegation，核对 checkEffort 后按 dispatch 的 thinking 派工。研发项目全局看 engineering，按同名指南补齐质量组和架构组。分配新任务看 freeIds，继续原任务看 dispatch，包含等待中的成员。ready 是候选，held 给出暂缓原因。phase 表示当前阶段，resumePhase 提示继续原任务。可传 departmentId。每类默认 8 条，保存 cursor。',
   scope,
   ['projectId'],
   true,
@@ -190,7 +193,7 @@ add(
     memberId: id,
     ...member,
     expectedSessionId: { ...login.sessionId, description: '仅在绑定与上次读取一致时更新。空字符串代表尚未绑定。' },
-    status: choice('idle', 'working', 'waiting', 'sleeping'),
+    status: { ...choice('idle', 'working', 'waiting', 'sleeping'), description: '兼容旧版。使用任务流程和 activity 同步工作。等待中、休眠和空闲根据任务与历史自动判断，无需手填。' },
     activity: { ...choice(...activityKinds), description: '本人开始 review、coordinate 或 report。用 progress 写进展，pause 暂停，finish 结束协调或整理。与资料和 status 分开调用。' },
     activityId: { ...id, description: '更新或结束本次登记时传上次返回的 activity.id，避免误结束后一次工作。' },
     packId: id,
@@ -248,10 +251,10 @@ add(
 );
 add(
   'report',
-  '将整理后的汇报发给直属负责人。项目负责人提交给用户。仅在确需立即介入时用 urgent。',
+  '合并后向直属负责人汇报。项目负责人的原文直接展示给用户。先讲结论，仅在确需立即介入时用 urgent。',
   {
     fromId: id,
-    text,
+    text: { ...text, description: reportGuide + '例如「质量组和架构组已就位，原有三个组继续开发。」详细证据留在任务里。' },
     level: choice('normal', 'important', 'urgent'),
   },
   ['fromId', 'text'],
@@ -418,10 +421,14 @@ function invoke(db, name, params = {}, source = 'mcp') {
   }
   const result = db.call(name, args);
   // Clients may have cached an older tool description. Never reject or retry a saved update for style.
+  if (name === 'updateMember' && args.activity === 'report')
+    return { ...result, reportHint: '整理完成后用 report 汇报。' + reportGuide };
+  if (name === 'report' && (tooLong(result.text, 60) ||
+      /\b(?:staffed|sessionId|memberId|packId|actorId|projectId|fromId|toId)\b|未绑定\s*0\b|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(result.text)))
+    return { ...result, reportHint: '本次已保存，无需重发。下次汇报请' + reportGuide };
   const { note } = args;
   const savedNote = name === 'progressPack' || (name === 'updateMember' && result.activity?.note === note);
-  if (note && savedNote &&
-      (Array.from(note).length > 32 || Array.from(sentences.segment(note)).filter((s) => s.segment.trim()).length > 2))
+  if (note && savedNote && tooLong(note, 32))
     return { ...result, noteHint: '本次已保存，无需重发。下次 note ' + noteGuide };
   return result;
 }

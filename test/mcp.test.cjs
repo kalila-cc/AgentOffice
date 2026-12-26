@@ -151,6 +151,8 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
   assert.ok(fields.activityId && fields.note && fields.packId && fields.expectedRevision);
   const progress = discovery.tools.find((tool) => tool.name === 'progressPack').inputSchema.properties;
   for (const field of [fields.note, progress.note]) assert.match(field.description, /1–2 句.*32 字/);
+  const report = discovery.tools.find((tool) => tool.name === 'report');
+  assert.match(report.inputSchema.properties.text.description, /1–2 句.*60 字.*结果.*影响/);
   assert.equal(spec.annotations.readOnlyHint, true);
   assert.equal(spec.annotations.destructiveHint, false);
   assert.deepEqual(spec.inputSchema.required, []);
@@ -166,6 +168,7 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual({ topic, title }, directory.topics[i]);
     if (['workflow', 'worker', 'review', 'workload'].includes(topic)) assert.match(content, /1–2 句.*32 字/);
+    if (['workflow', 'reporting'].includes(topic)) assert.match(content, /1–2 句.*60 字/);
     if (['project', 'department', 'review'].includes(topic)) {
       assert.match(content, /一线成员/);
       assert.match(content, /不直接改工程|不可亲自修|不代修/);
@@ -438,7 +441,13 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     assert.equal(full.output, 'v2/\n已修订');
     await call('snapshot', { projectId, view: 'all', memberId: worker.id }, true);
     const report = await call('report', { fromId: worker.id, text: '剑士完成', actorId: worker.id });
+    assert.equal(report.reportHint, undefined);
+    const verbose = '两组均为 staffed，未绑定 0。';
+    const sent = await call('report', { fromId: worker.id, text: verbose, actorId: worker.id });
+    assert.match(sent.reportHint, /已保存.*无需重发.*60 字/);
     const inbox = await call('inbox', { memberId: dept.leadId });
+    assert.equal(inbox.items.filter((row) => row.text === verbose).length, 1);
+    assert.equal(inbox.items.find((row) => row.id === sent.id).reportHint, undefined);
     assert(inbox.items.some((row) => row.id === report.id));
     assert(!(await call('inbox', { memberId: p.leadId })).items.some((row) => row.id === report.id));
     await call('readReports', { projectId, ids: [report.id], actorId: dept.leadId });

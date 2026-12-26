@@ -155,7 +155,7 @@ test('进度、暂停、重新开始、退回修改、版本记录与独立验�
   assert.throws(() => call('reviewPack', { packId, accept: false }), /退回原因/);
   const redo = call('reviewPack', { packId, actorId: dept.leadId, accept: false, feedback: '修复接缝' });
   assert.equal(redo.status, 'rework');
-  assert.equal(status(), 'idle');
+  assert.equal(status(), 'waiting');
   call('startPack', { packId, actorId });
   const v2 = call('submitPack', { packId, actorId, output: 'v2' });
   assert.equal(v2.revision, 2);
@@ -296,6 +296,31 @@ function diskFixture(t) {
   });
   return { ...state, file };
 }
+test('旧库只读打开时按历史记录恢复主管及成员状态，不回写状态或增加事件', (t) => {
+  const { db, call, file, projectId, dept, project, c, d, pack } = diskFixture(t);
+  const other = call('createDepartment', { projectId, name: '架构组' });
+  const self = { actorId: other.leadId, memberId: other.leadId };
+  const { activity } = call('updateMember', { ...self, activity: 'report' });
+  call('updateMember', { ...self, activity: 'finish', activityId: activity.id });
+  const { id: packId } = pack();
+  call('startPack', { packId });
+  call('submitPack', { packId, output: '初稿' });
+  call('reviewPack', { packId, accept: true });
+  db.db.exec("UPDATE members SET status='idle'; DROP TABLE memberActivities");
+  const events = db.db.prepare('SELECT count(*) n FROM events').get().n;
+  const reader = new Store(file, { readOnly: true, capacity: fixed });
+  try {
+    const states = () => Object.fromEntries(reader.call('snapshot', { projectId }).members.map((m) => [m.id, m.status]));
+    assert.deepEqual(states(), {
+      [project.leadId]: 'sleeping', [dept.leadId]: 'sleeping', [other.leadId]: 'sleeping',
+      [c.id]: 'sleeping', [d.id]: 'idle',
+    });
+    assert.equal(reader.db.prepare('SELECT total_changes() n').get().n, 0);
+    assert.equal(db.db.prepare("SELECT count(*) n FROM members WHERE status<>'idle'").get().n, 0);
+    assert.equal(db.db.prepare('SELECT count(*) n FROM events').get().n, events);
+  } finally { reader.close(); }
+});
+
 test('动态并行兼容旧库，默认四人自动调节，保留旧自定义值及升级后手动设置的四人', (t) => {
   const { db, file, projectId, call } = diskFixture(t);
   const manual = call('createProject', { name: '手动', maxActive: 2 });
