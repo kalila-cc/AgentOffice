@@ -56,6 +56,7 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     assert.equal(responses[0].error.code, -32700);
     assert.equal(responses[1].error.code, -32002);
     assert.equal(responses[2].result.protocolVersion, version === '2099-01-01' ? '2025-11-25' : version);
+    assert.deepEqual(responses[2].result.serverInfo, { name: 'agentoffice', version: require('../package.json').version });
     assert.deepEqual(responses[3].result, {});
     const tools = responses[4].result.tools;
     assert.match(responses[2].result.instructions, /guide/);

@@ -2,9 +2,9 @@
 
 **桌面端只读展示，Codex 负责协作。** 在组织图上查看谁在做什么、哪里遇到了问题、哪些成果已经验收。团队通过本机 MCP 接口维护项目和成员、分配任务、提交成果和更新共享上下文。关闭窗口不会中断 Codex 会话。
 
-[快速上手](#快速上手) · [接入 Codex](#接入-codex) · [让 Codex 建组](#让-codex-建组) · [AI 协作指南](./README.ai.md) · [故障排查](#故障排查) · [开发与测试](#开发与测试)
+[下载 Windows 版](https://github.com/kalila-cc/AgentOffice/releases/latest) · [快速上手](#快速上手) · [接入 Codex](#接入-codex) · [让 Codex 建组](#让-codex-建组) · [AI 协作指南](./README.ai.md) · [故障排查](#故障排查) · [开发与测试](#开发与测试)
 
-> AgentOffice 是独立项目。当前版本 0.1.0，已在 Windows x64 上验证。打开示例、浏览项目和查看进度都不会启动模型。
+> AgentOffice 是独立项目，已在 Windows x64 上验证。打开示例、浏览项目和查看进度都不会启动模型。
 
 ![示例项目「浮岛物语」的组织图，展示三部门的工作进度和待验收成果](./docs/team.png)
 
@@ -41,11 +41,15 @@
 
 ## 快速上手
 
-### 已有 Windows 程序
+### 下载 Windows 便携版
+
+在 [GitHub Releases](https://github.com/kalila-cc/AgentOffice/releases/latest) 的 **Assets** 下下载文件名以 `-windows-x64.zip` 结尾的压缩包。完整解压后运行文件夹中的 `AgentOffice.exe`。标注为 `Source code` 的压缩包只包含源码。
+
+如需核对文件完整性，可在 PowerShell 中运行 `Get-FileHash .\AgentOffice-v1.0.0-windows-x64.zip -Algorithm SHA256`，将文件名换成实际下载的版本，与同一发布页的 `.sha256` 文件对照。
 
 直接运行桌面程序无需单独安装 Node.js。通过 MCP 或命令行读写项目时，需要系统中的 Node.js。支持 **22.x（至少 22.16.0）或 24 及以上版本**，可沿用已安装的兼容版本。
 
-1. 将整个程序目录放在固定位置，运行 `AgentOffice.exe`。保留同目录的 `resources`、`locales` 和运行库。
+1. 将整个程序目录放在固定位置，保留同目录的 `resources`、`locales` 和运行库。
 2. 打开示例项目「浮岛物语」。在「组织架构」点击一名成员，查看职责、推理强度和任务。
 3. 打开「验收中心」，选一项待验收的任务，查看交付内容、验收标准和工作记录。
 4. [接入 Codex](#接入-codex) 后，让项目负责人在 Codex 中创建或选择项目。打开「项目列表」可查看实际项目。示例数据仅供预览。
@@ -338,6 +342,19 @@ Windows 默认数据目录为 `%APPDATA%\AgentOffice`。MCP 或 CLI 创建和维
 `ui/` 包含 React 界面，`core/` 管理 SQLite 和负载判断，`bridge/` 提供 MCP 与 CLI，`runner/` 包含 CLI 定位工具和旧版托管模块，桌面端不加载执行器。提交变更时请附复现步骤与测试结果。不要提交 `node_modules/`、`dist/`、`release/`、`work/`、本地数据库或登录配置。
 
 修改 `bridge/tools.cjs`、`bridge/status.cjs`、`bridge/guide.cjs`、`core/store.cjs` 或 `core/capacity.cjs` 后，在独立开发副本运行 `npm.cmd run mcp:publish` 和测试，将发布标记与代码一起提交。手动部署时最后替换发布标记。启动时会校验文件是否配套。这个标记只校验一致性，不能验证来源。只从可信渠道更新安装目录。新增本地依赖要加入 `bridge/live.cjs` 的文件列表并在模块顶层加载。变更启动程序或加载器需要重连。热更新只用于向后兼容的业务逻辑及数据库变更，涉及数据迁移时请另行验证旧版共存和备份方案。
+
+### 发布 Windows 便携版
+
+[发布工作流](./.github/workflows/release.yml) 只在推送 `v主版本.次版本.修订号` 格式的标签时运行。日常推送分支不会创建 Release。版本号来自 `package.json`，提交前同步更新 `package-lock.json`。在已验证的提交上创建带说明的标签，标签说明将用作发布说明。
+
+```powershell
+git push origin main
+$tag = 'v' + (Get-Content -Raw package.json | ConvertFrom-Json).version
+git tag -a $tag    # 在编辑器里填写本次发布说明
+git push origin "refs/tags/$tag"
+```
+
+GitHub Actions 在 Windows x64 上核对版本、安装锁定的依赖、运行测试并打包。解压后验证应用启动、版本号和只读限制，通过后再发布 ZIP 与 SHA-256 校验文件。构建目录和压缩包无需提交到 Git。
 
 ## 许可证
 

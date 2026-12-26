@@ -7,6 +7,7 @@ const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
 const live = require('./live.cjs');
+const { version: appVersion } = require('../package.json');
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const record = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const error = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -85,7 +86,7 @@ function server(fixedDb, notify) {
       return success({
         protocolVersion: version,
         capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: 'agentoffice', version: '0.1.0' },
+        serverInfo: { name: 'agentoffice', version: appVersion },
         instructions,
       });
     }

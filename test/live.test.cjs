@@ -14,6 +14,7 @@ function fixture(t) {
   const source = (name) => fs.readFileSync(file(name), 'utf8');
   const change = (name, text) => fs.writeFileSync(file(name), text);
   for (const dir of ['bridge', 'core']) fs.cpSync(path.join(__dirname, '..', dir), file(dir), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '..', 'package.json'), file('package.json'));
   const live = require(file('bridge/live.cjs'));
   const db = file('isolated.sqlite');
   t.after(() => {

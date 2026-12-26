@@ -881,6 +881,10 @@ async function verifyViews(app, p) {
       await verifyViewer(p);
     };
     if (!only || only === 'boundary') await verifyBoundary(p);
+    if (only === 'boundary') {
+      assert.equal(await app.evaluate(({ app }) => app.getVersion()), require('../package.json').version);
+      await p.locator('.tree .member').first().waitFor();
+    }
     if (only === 'sync') {
       const card = p.locator('.twig .member').filter({ hasText: '青栀' });
       const detail = p.getByTestId('member-activity');

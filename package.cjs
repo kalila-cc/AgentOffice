@@ -2,6 +2,7 @@
 const fs = require('node:fs'),
   path = require('node:path'),
   ResEdit = require('resedit');
+const { version, dependencies } = require('./package.json');
 const root = __dirname,
   bin = path.dirname(require('electron'));
 const out = path.resolve(process.env.AGENTOFFICE_OUTPUT || path.join(root, 'release'), 'AgentOffice');
@@ -21,6 +22,9 @@ function buildExe() {
     ResEdit.Resource.IconGroupEntry.replaceIconsForResource(resources.entries, g.id, g.lang, [icon]);
   }
   for (const v of ResEdit.Resource.VersionInfo.fromEntries(resources.entries)) {
+    // Update the numeric Windows resource as well as the localized display strings.
+    v.setFileVersion(version + '.0');
+    v.setProductVersion(version + '.0');
     for (const locale of v.getAllLanguagesForStringValues()) {
       v.setStringValues(locale, {
         CompanyName: 'AgentOffice',
@@ -28,8 +32,8 @@ function buildExe() {
         InternalName: 'AgentOffice',
         OriginalFilename: 'AgentOffice.exe',
         ProductName: 'AgentOffice',
-        ProductVersion: '0.1.0',
-        FileVersion: '0.1.0',
+        ProductVersion: version,
+        FileVersion: version,
       });
     }
     v.outputToResourceEntries(resources.entries);
@@ -66,7 +70,7 @@ for (const image of ['team.png', 'team-dark.png', 'board.png', 'appearance.png']
   if (fs.existsSync(source)) copy(source, path.join(out, 'docs', image));
 }
 for (const pkg of [
-  ...Object.keys(require('./package.json').dependencies),
+  ...Object.keys(dependencies),
   'react-is',
   'scheduler',
   'motion-utils',
