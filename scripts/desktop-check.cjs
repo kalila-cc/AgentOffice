@@ -83,6 +83,14 @@ async function verifySetupPrompt(app, p) {
     assert.equal(copied, await setup.locator('.longtext').innerText());
     const bridge = path.join(await app.evaluate(({ app }) => app.getAppPath()), 'bridge', 'mcp.cjs');
     assert.ok(copied.includes("'" + bridge.replaceAll("'", "''") + "'"));
+    const cwd = copied.match(/^cwd = (.+)$/gm);
+    assert.equal(cwd?.length, 1, 'The prompt must provide one cwd line for both new and existing registrations');
+    const directory = JSON.parse(cwd[0].slice('cwd = '.length));
+    assert.ok(path.isAbsolute(directory));
+    assert.equal(path.normalize(directory), path.dirname(bridge));
+    assert.match(copied, /\[mcp_servers\.agentoffice\].*cwd = .*transport\.cwd.*原生调用.*list/s);
+    const manual = setup.locator('details').nth(1);
+    if (await manual.count()) assert.equal(await manual.locator('code').last().textContent(), cwd[0]);
     assert.match(copied, /mcp get agentoffice.*仅在确认未注册.*mcp add agentoffice.*list.*只读/s);
     assert.match(copied, /22\.16\.0.*24 及以上版本/s);
     assert.doesNotMatch(copied, /mcp remove|createProject|undefined|浮岛物语/);

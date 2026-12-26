@@ -10,6 +10,10 @@ const { createRunner } = require('./runner/index.cjs');
 const { pathToFileURL } = require('node:url');
 const populate = require('./demo.cjs');
 const page = pathToFileURL(path.join(__dirname, 'dist/index.html')).href;
+const bridgeDir = path.join(__dirname, 'bridge');
+const bridge = path.join(bridgeDir, 'mcp.cjs');
+const samePath = (value, expected) =>
+  typeof value === 'string' && path.isAbsolute(value) && path.relative(value, expected) === '';
 const base = path.dirname(defaultDbPath()),
   exampleFile = path.join(base, 'example.sqlite');
 const allow = new Set([
@@ -88,17 +92,16 @@ async function handle(action, arg) {
         ['mcp', 'get', 'agentoffice', '--json'],
         { windowsHide: true, timeout: 4000 },
       );
-      const info = JSON.parse(stdout),
-        entry = path.join(__dirname, 'bridge', 'mcp.cjs');
-      return info.enabled && info.transport?.args?.some((p) => path.isAbsolute(p) && !path.relative(p, entry))
-        ? 'registered'
-        : 'other';
+      const { enabled, transport } = JSON.parse(stdout);
+      if (!enabled || transport?.type !== 'stdio' || !transport.args?.some((arg) => samePath(arg, bridge)))
+        return 'other';
+      // Without an explicit cwd, a deleted chat folder can prevent Node from starting.
+      return samePath(transport.cwd, bridgeDir) ? 'registered' : 'needsCwd';
     } catch {
       return 'unknown';
     }
   }
-  if (action === 'config')
-    return { db: defaultDbPath(), bridge: path.join(__dirname, 'bridge', 'mcp.cjs'), version: app.getVersion() };
+  if (action === 'config') return { db: defaultDbPath(), bridge, bridgeDir, version: app.getVersion() };
   if (action === 'copy') {
     clipboard.writeText(String(arg.text));
     return true;
