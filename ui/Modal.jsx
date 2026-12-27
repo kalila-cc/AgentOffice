@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
+import { TaskWaits } from './WaitMap';
 import { X, ArrowRight } from '@phosphor-icons/react';
 import { useDesk, Status, Progress, CopyBtn, Person, BoxLink, time, IconButton, phaseNames } from './shared';
 
@@ -24,6 +25,7 @@ function Detail({ p }) {
           {p.revision ? '已提交第 ' + p.revision + ' 版' : '尚未提交'}
         </span>
       </div>
+      <TaskWaits task={p} />
       {p.phase && (
         <div className="mb-5" data-testid="task-phases">
           <div className="flex items-center gap-2 flex-wrap text-[13px]">
@@ -44,7 +46,7 @@ function Detail({ p }) {
       )}
       {p.feedback && (
         <div className={'note ' + (p.status !== 'done' ? 'warn' : '')}>
-          <b>{p.status === 'blocked' ? '受阻原因' : '验收意见'}</b>
+          <b>{p.scopeRequestId ? '待主管确认范围' : p.status === 'blocked' ? '受阻原因' : '验收意见'}</b>
           <p>{p.feedback}</p>
         </div>
       )}
@@ -59,6 +61,14 @@ function Detail({ p }) {
       )}
       <h3>工作内容</h3>
       <p className="longtext">{p.description || '未填写工作说明'}</p>
+      {p.writeScope && (
+        <>
+          <h3>可修改范围</h3>
+          <p className="longtext">{p.writeScope}</p>
+          <h3>只读范围</h3>
+          <p className="longtext">{p.readOnlyScope}</p>
+        </>
+      )}
       <h3>验收标准</h3>
       <p className="longtext">{p.criteria || '尚未指定'}</p>
       {!!p.dependsOn.length && (

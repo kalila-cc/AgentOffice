@@ -29,7 +29,9 @@ test('示例项目的所有交付物都由一线成员制作，主管验收', (t
   const db = new Store(':memory:', { capacity: fixed });
   t.after(() => db.close());
   require('../demo.cjs')(db);
-  const { members, packs } = db.call('snapshot', { projectId: db.call('list')[0].id });
+  const { members, packs, departments } = db.call('snapshot', { projectId: db.call('list')[0].id });
+  const art = departments.find((d) => d.discipline === 'art');
+  assert.deepEqual(members.filter((m) => m.departmentId === art.id).map((m) => m.effort), Array(4).fill('high'));
   const kinds = new Map(members.map((m) => [m.id, m.kind]));
   assert.ok(packs.length > 0);
   for (const item of packs) {
@@ -417,6 +419,41 @@ test('研发标记兼容旧库，只读时不迁移，写入后持久保存已�
   assert.equal(after.departments[0].id, dept.id);
   assert.equal(after.departments[0].discipline, 'other');
   assert.equal(after.members.length, 4);
+});
+
+test('旧版部门职能约束可升级为美术，保留其他部门、绑定、档位和在途任务', (t) => {
+  const { db, call, file, projectId, dept, c, pack } = diskFixture(t);
+  call('createDepartment', { projectId, name: '研发组', discipline: 'development' });
+  call('updateMember', { memberId: c.id, sessionId: 'original-session' });
+  call('startPack', { packId: pack().id });
+  db.db.exec(`
+    ALTER TABLE projects DROP COLUMN hasArt;
+    ALTER TABLE departments DROP COLUMN discipline;
+    ALTER TABLE departments ADD COLUMN discipline TEXT NOT NULL DEFAULT 'auto'
+      CHECK(discipline IN ('auto','development','quality','architecture','other'));
+    UPDATE departments SET discipline=CASE name WHEN '研发组' THEN 'development' ELSE 'other' END;
+  `);
+  db.close();
+  const reader = new Store(file, { readOnly: true, capacity: fixed });
+  const snapshot = () => reader.call('snapshot', { projectId });
+  try {
+    const original = snapshot();
+    assert.equal(original.project.hasArt, undefined);
+    const writer = new Store(file, { capacity: fixed });
+    try {
+      assert.deepEqual(snapshot(), original);
+      writer.call('updateDepartment', { departmentId: dept.id, discipline: 'art' });
+      writer.call('updateProject', { projectId, hasArt: true });
+      assert.deepEqual(writer.db.prepare('PRAGMA foreign_key_check').all(), []);
+    } finally { writer.close(); }
+    const again = new Store(file, { capacity: fixed });
+    again.close();
+    const upgraded = snapshot();
+    assert.equal(upgraded.project.hasArt, true);
+    assert.deepEqual(upgraded.departments.map((d) => d.discipline), ['art', 'development']);
+    assert.deepEqual(upgraded.members, original.members);
+    assert.deepEqual(upgraded.packs, original.packs);
+  } finally { reader.close(); }
 });
 
 test('桌面只读连接不建库、迁移或写入，可持续读取其他进程的更新', (t) => {

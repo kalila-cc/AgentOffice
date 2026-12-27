@@ -5,6 +5,7 @@ module.exports = function populate(db) {
     name: '浮岛物语',
     description: '完成浮岛探索游戏的首个可玩章节，交付角色动作、互动场景和可运行的试玩版本。',
     leadName: '青禾',
+    hasArt: true,
     sessionId: '示例会话 A',
     maxActive: 6,
   });
@@ -44,7 +45,8 @@ module.exports = function populate(db) {
   }
   edit(root, '统筹首章制作，协调跨部门依赖，负责版本验收与交付。');
   for (const [name, leadName, description, ...members] of meta) {
-    const d = doOp('createDepartment', { projectId, name, leadName, description, sessionId: session() });
+    const d = doOp('createDepartment', { projectId, name, leadName, description, sessionId: session(),
+      ...(name === '美术部' && { discipline: 'art' }) });
     team.push(d.leadId);
     edit(d.leadId, description);
     for (const [name, role, description] of members)
@@ -55,18 +57,18 @@ module.exports = function populate(db) {
           role,
           description,
           sessionId: session(),
-          effort: name === '小白' ? 'medium' : 'xhigh',
+          ...(name === '小白' && { effort: 'medium' }),
         }).id,
       );
   }
   const [art, dev] = team;
-  function pack(assigneeId, title, description, criteria, progress, output = '', dependsOn = []) {
+  function pack(assigneeId, title, description, criteria, progress, update, dependsOn = []) {
     const id = doOp('createPack', { projectId, title, assigneeId, description, criteria, dependsOn }).id;
     if (progress) {
       doOp('startPack', { packId: id });
-      if (progress < 99) doOp('progressPack', { packId: id, progress, note: description });
+      if (progress < 99) doOp('progressPack', { packId: id, progress, ...update });
       else {
-        doOp('submitPack', { packId: id, output });
+        doOp('submitPack', { packId: id, output: update });
         if (progress === 100)
           doOp('reviewPack', { packId: id, accept: true, feedback: '已核对交付清单，通过验收。' });
       }
@@ -111,7 +113,7 @@ module.exports = function populate(db) {
     '完成剑士的待机、奔跑、攻击与受击动作，整理导出文件。',
     '四组动作起止帧衔接，透明背景，锚点一致。',
     76,
-    '',
+    { note: '待机、奔跑和攻击动作已完成。', nextAction: '补齐受击动作并检查衔接' },
     [guide],
   );
   pack(
@@ -120,7 +122,7 @@ module.exports = function populate(db) {
     '完成法师的角色设定与四组动作。',
     '符合统一比例，帧序与命名通过校验。',
     54,
-    '',
+    { note: '法师的四组动作已有初稿。', nextAction: '统一各帧的披风配色' },
     [guide],
   );
   const scene = pack(
@@ -137,6 +139,7 @@ module.exports = function populate(db) {
     '接入骨骼动画、碰撞检测和场景传送。',
     '移动无穿模，场景间能往返。',
     68,
+    { note: '角色移动和碰撞检测已接入。', nextAction: '测试往返港口时的落点' },
   );
   pack(
     workers[4],

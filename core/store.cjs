@@ -1,15 +1,17 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
-const { randomUUID } = require('node:crypto');
-const { mkdirSync } = require('node:fs');
+const { randomUUID, createHash } = require('node:crypto');
+const fs = require('node:fs');
+const { mkdirSync } = fs;
+const { crc32 } = require('node:zlib');
 const path = require('node:path');
 const os = require('node:os');
 const { capacity: defaultCapacity, observePressure, point } = require('./capacity.cjs');
 // Private state travels with the existing MCP retry guards, never via JSON.
 const admission = Symbol('heavy admission');
 const historyLimit = 2000;
-const disciplines = ['auto', 'development', 'quality', 'architecture', 'other'];
+const disciplines = ['auto', 'development', 'quality', 'architecture', 'art', 'other'];
 const activityLabels = { review: '验收中', coordinate: '协调中', report: '整理汇报' };
 const activityKinds = [...Object.keys(activityLabels), 'progress', 'pause', 'finish'];
 // Coordination is visible on the organization chart without using a worker slot.
@@ -93,6 +95,11 @@ CREATE TABLE IF NOT EXISTS projects(
   leadId TEXT NOT NULL REFERENCES members(id) DEFERRABLE INITIALLY DEFERRED,
   maxActive INTEGER NOT NULL CHECK(maxActive BETWEEN 1 AND 100),
   archived INTEGER NOT NULL CHECK(archived IN (0,1)), createdAt TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS projectCovers(
+  projectId TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  revision TEXT NOT NULL, mimeType TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+  image BLOB NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS departments(
   id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
@@ -208,10 +215,19 @@ function decode(row) {
   // An unset flag lets older projects receive suggestions without classifying them permanently.
   if (obj.hasDevelopment === null) delete obj.hasDevelopment;
   else if ('hasDevelopment' in obj) obj.hasDevelopment = !!obj.hasDevelopment;
+  if (obj.hasArt === null) delete obj.hasArt;
+  else if ('hasArt' in obj) obj.hasArt = !!obj.hasArt;
   if ('maxActive' in obj) obj.autoActive = obj.autoActive == null ? obj.maxActive === 4 : !!obj.autoActive;
   if ('archived' in obj) obj.archived = !!obj.archived;
   if ('read' in obj) obj.read = !!obj.read;
+  if (obj.completed === 1) obj.completed = true;
+  else if (obj.completed === 0) delete obj.completed;
   if ('dependsOn' in obj) obj.dependsOn = JSON.parse(obj.dependsOn);
+  if (obj.waitInfo) obj.waitInfo = JSON.parse(obj.waitInfo);
+  else if (obj.waitInfo === null) delete obj.waitInfo;
+  if (obj.writeScope === null) delete obj.writeScope;
+  if (obj.readOnlyScope === null) delete obj.readOnlyScope;
+  if (obj.scopeRequestId === null) delete obj.scopeRequestId;
   if (obj.phases) obj.phases = JSON.parse(obj.phases);
   else if ('phases' in obj) {
     delete obj.phases;
@@ -220,6 +236,129 @@ function decode(row) {
   return obj;
 }
 const encode = (v) => (Array.isArray(v) ? JSON.stringify(v) : typeof v === 'boolean' ? Number(v) : v);
+
+// Keep images separate from snapshots and events. Neither source paths nor
+// encoded images are part of a project's public fields.
+const coverInfo = 'revision,mimeType,width,height,length(image) AS bytes';
+const maxCoverBytes = 8 * 1024 * 1024;
+const coverSizeError = '封面图片不能为空或超过 8 MiB';
+const invalidCover = '图片损坏或格式不支持，请使用静态 PNG、JPEG 或 WebP 图片';
+const coverTypes = { '.png': 'image/png', '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.webp': 'image/webp' };
+
+function readCoverFile(file) {
+  const local = process.platform === 'win32' ? /^[a-z]:[\\/][^:]*$/i.test(file) : file.startsWith('/') && !file.startsWith('//');
+  check(local && path.isAbsolute(file), '请提供本机图片的绝对路径，不支持网址或网络路径');
+  const type = coverTypes[path.extname(file).toLowerCase()];
+  check(type, invalidCover);
+  let fd, bytes;
+  try {
+    if (!fs.lstatSync(file).isFile()) throw Error();
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw Error();
+    // Read only the checked length, even if the input is being rewritten.
+    if (stat.size > 0 && stat.size <= maxCoverBytes) {
+      bytes = Buffer.alloc(stat.size);
+      for (let offset = 0; offset < bytes.length;) {
+        const n = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!n) throw Error();
+        offset += n;
+      }
+    }
+  } catch {
+    throw Error('无法读取封面，请检查本机图片路径和读取权限');
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  check(bytes, coverSizeError);
+  return { bytes, type };
+}
+
+function readCoverBase64(input) {
+  const prefix = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(input);
+  const body = prefix ? input.slice(prefix[0].length) : input;
+  check(body.length <= Math.ceil(maxCoverBytes / 3) * 4, coverSizeError);
+  const bytes = Buffer.from(body, 'base64');
+  check(bytes.length && bytes.toString('base64') === body, '封面的 Base64 编码无效');
+  check(bytes.length <= maxCoverBytes, coverSizeError);
+  return { bytes, type: prefix?.[1].toLowerCase() };
+}
+
+// Validate the container, static frame and pixel budget before storing.
+// The desktop's image decoder handles the compressed pixel data.
+function coverFrame(b) {
+  if (b.length >= 45 && b.toString('hex', 0, 8) === '89504e470d0a1a0a') {
+    let data = false;
+    for (let i = 8; i + 12 <= b.length;) {
+      const length = b.readUInt32BE(i);
+      const kind = b.toString('latin1', i + 4, i + 8);
+      const end = i + 8 + length;
+      check(end + 4 <= b.length && crc32(b.subarray(i + 4, end)) === b.readUInt32BE(end), invalidCover);
+      if (i === 8) check(kind === 'IHDR' && length === 13, invalidCover);
+      else check(kind !== 'IHDR' && kind !== 'acTL', invalidCover);
+      if (kind === 'IDAT' && length) data = true;
+      if (kind === 'IEND') {
+        check(data && !length && end + 4 === b.length, invalidCover);
+        return ['image/png', b.readUInt32BE(16), b.readUInt32BE(20)];
+      }
+      i = end + 4;
+    }
+  } else if (b.length >= 20 && b.readUInt16BE(0) === 0xffd8 && b.readUInt16BE(b.length - 2) === 0xffd9) {
+    let frame;
+    for (let i = 2; i + 4 <= b.length && b[i] === 0xff;) {
+      while (b[i] === 0xff) i++;
+      if (i + 3 > b.length) break;
+      const marker = b[i++];
+      const length = b.readUInt16BE(i);
+      check(length >= 2 && i + length < b.length - 2, invalidCover);
+      if ([0xc0, 0xc1, 0xc2].includes(marker)) {
+        check(!frame && length >= 11, invalidCover);
+        frame = ['image/jpeg', b.readUInt16BE(i + 5), b.readUInt16BE(i + 3)];
+      }
+      if (marker === 0xda && frame && length >= 8) return frame;
+      i += length;
+    }
+  } else if (b.length >= 25 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') {
+    check(b.readUInt32LE(4) + 8 === b.length, invalidCover);
+    let canvas, frame;
+    for (let i = 12; i < b.length;) {
+      check(i + 8 <= b.length, invalidCover);
+      const kind = b.toString('latin1', i, i + 4);
+      const n = b.readUInt32LE(i + 4);
+      i += 8;
+      check(i + n + (n & 1) <= b.length && !['ANIM', 'ANMF'].includes(kind), invalidCover);
+      if (kind === 'VP8X') {
+        check(i === 20 && n === 10 && !(b[i] & 2), invalidCover);
+        canvas = [1 + b.readUIntLE(i + 4, 3), 1 + b.readUIntLE(i + 7, 3)];
+      } else if (kind === 'VP8 ') {
+        check(!frame && n > 10 && b.readUIntBE(i + 3, 3) === 0x9d012a, invalidCover);
+        frame = [b.readUInt16LE(i + 6) & 0x3fff, b.readUInt16LE(i + 8) & 0x3fff];
+      } else if (kind === 'VP8L') {
+        check(!frame && n > 5 && b[i] === 0x2f, invalidCover);
+        const bits = b.readUInt32LE(i + 1);
+        frame = [1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff)];
+      }
+      i += n + (n & 1);
+    }
+    if (frame && (!canvas || canvas.every((v, i) => v === frame[i]))) return ['image/webp', ...frame];
+  }
+  throw Error(invalidCover);
+}
+
+function prepareCover(a) {
+  check(Number(has(a, 'imagePath')) + Number(has(a, 'imageBase64')) + Number(a.clear === true) === 1,
+    '请只选一种方式传入 imagePath、imageBase64 或 clear=true');
+  if (a.clear === true) return null;
+  const { bytes, type } = has(a, 'imagePath')
+    ? readCoverFile(string(a.imagePath, '图片路径', 4096, true))
+    : readCoverBase64(string(a.imageBase64, '图片编码', 11184844, true));
+  const [mimeType, width, height] = coverFrame(bytes);
+  check(!type || type === mimeType, '封面格式与文件扩展名或声明的图片类型不一致');
+  check(width && height && width <= 8192 && height <= 8192 && width * height <= 16777216,
+    '图片尺寸无效，单边最多 8192 像素，总计最多 16777216 像素');
+  const revision = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+  return { bytes, mimeType, width, height, revision };
+}
 
 class Store {
   constructor(file = defaultDbPath(), { capacity, readOnly = false } = {}) {
@@ -251,14 +390,23 @@ class Store {
       db.exec('BEGIN IMMEDIATE;' + schema + limitsSchema);
       if (!db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='hasDevelopment'").get())
         db.exec('ALTER TABLE projects ADD COLUMN hasDevelopment INTEGER CHECK(hasDevelopment IN (0,1))');
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='hasArt'").get())
+        db.exec('ALTER TABLE projects ADD COLUMN hasArt INTEGER CHECK(hasArt IN (0,1))');
       // Old releases did not distinguish the default of four from an explicit four.
       if (!db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='autoActive'").get())
         db.exec('ALTER TABLE projects ADD COLUMN autoActive INTEGER CHECK(autoActive IN (0,1))');
-      if (!db.prepare("SELECT 1 FROM pragma_table_info('departments') WHERE name='discipline'").get())
-        db.exec(
-          "ALTER TABLE departments ADD COLUMN discipline TEXT NOT NULL DEFAULT 'auto' " +
-            "CHECK(discipline IN ('" + disciplines.join("','") + "'))",
-        );
+      const addDiscipline = "ALTER TABLE departments ADD COLUMN discipline TEXT NOT NULL DEFAULT 'auto' " +
+        "CHECK(discipline IN ('" + disciplines.join("','") + "'))";
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('departments') WHERE name='discipline'").get()) {
+        db.exec(addDiscipline);
+      } else if (!db.prepare("SELECT sql FROM sqlite_schema WHERE name='departments'").get().sql.includes("'art'")) {
+        // Expand the old column CHECK in the same transaction. Keep department
+        // IDs, row order, bindings and all existing discipline values intact.
+        db.exec('ALTER TABLE departments RENAME COLUMN discipline TO previousDiscipline');
+        db.exec(addDiscipline);
+        db.exec('UPDATE departments SET discipline=previousDiscipline');
+        db.exec('ALTER TABLE departments DROP COLUMN previousDiscipline');
+      }
       // A previous release stored no workload. Serialize this migration with all writers.
       const columns = db
         .prepare('PRAGMA table_info(packs)')
@@ -274,6 +422,15 @@ class Store {
       }
       if (!columns.includes('phases')) db.exec('ALTER TABLE packs ADD COLUMN phases TEXT');
       if (!columns.includes('phase')) db.exec('ALTER TABLE packs ADD COLUMN phase TEXT');
+      if (!columns.includes('writeScope')) db.exec('ALTER TABLE packs ADD COLUMN writeScope TEXT');
+      if (!columns.includes('readOnlyScope')) db.exec('ALTER TABLE packs ADD COLUMN readOnlyScope TEXT');
+      if (!columns.includes('scopeRequestId')) db.exec('ALTER TABLE packs ADD COLUMN scopeRequestId TEXT REFERENCES reports(id)');
+      // Keep time and cause on the original event. Editing a task later must
+      // not move the start of a wait or create another notification.
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='waitInfo'").get())
+        db.exec('ALTER TABLE events ADD COLUMN waitInfo TEXT');
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('reports') WHERE name='completed'").get())
+        db.exec('ALTER TABLE reports ADD COLUMN completed INTEGER NOT NULL DEFAULT 0 CHECK(completed=0 OR (completed=1 AND toId IS NULL))');
       // The first fixed-limit schema defaulted to 1 and did not accept 0 (automatic).
       if (
         !db
@@ -330,8 +487,9 @@ class Store {
     this.#sql(sql).run(...args);
     return row;
   }
-  #log(projectId, text, memberId = null, packId = null) {
-    this.#save('events', { id: randomUUID(), projectId, text, createdAt: now(), packId, memberId });
+  #log(projectId, text, memberId = null, packId = null, waitInfo) {
+    this.#save('events', { id: randomUUID(), projectId, text, createdAt: now(), packId, memberId,
+      ...(waitInfo && { waitInfo: JSON.stringify(waitInfo) }) });
   }
   #recordAdmission(trace, outcome) {
     const { requestId, projectId, packId, memberId, ...details } = trace;
@@ -485,6 +643,11 @@ class Store {
     check(typeof op === 'string' && args && typeof args === 'object' && !Array.isArray(args), '操作参数无效');
     const write = !reads.has(op);
     check(!this.readOnly || !write, '桌面端仅支持查看');
+    if (op === 'setProjectCover') {
+      // Check ownership before touching a file, then recheck in the write transaction.
+      this.#coverOwner(args);
+      args = { ...args, cover: prepareCover(args) };
+    }
     if (op === 'startPack') args = { ...args };
     if (
       this.useSensor &&
@@ -544,6 +707,35 @@ class Store {
     check(!editable || !p.archived, '项目已归档，请先恢复项目');
     return p;
   }
+  #coverOwner(a) {
+    const p = this.#project(a.projectId, null);
+    check(a.actorId === p.leadId, '请传项目负责人的 actorId 设置封面');
+    return p;
+  }
+  #hasCovers() {
+    return !this.readOnly || this.#sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projectCovers'").get();
+  }
+  // Desktop only. No MCP or CLI operation exposes the image bytes.
+  coverImage(projectId, revision) {
+    if (!this.#hasCovers()) return;
+    return this.#sql('SELECT mimeType,image FROM projectCovers WHERE projectId=? AND revision=?').get(projectId, revision);
+  }
+  #setCover(a) {
+    const p = this.#coverOwner(a);
+    const old = this.#sql('SELECT ' + coverInfo + ' FROM projectCovers WHERE projectId=?').get(p.id);
+    const cover = a.cover;
+    if (old?.revision === cover?.revision) return { projectId: p.id, cover: old ?? null, changed: false };
+    if (cover) {
+      this.#sql('INSERT INTO projectCovers(projectId,revision,mimeType,width,height,image) VALUES(?,?,?,?,?,?) ' +
+        'ON CONFLICT(projectId) DO UPDATE SET revision=excluded.revision,mimeType=excluded.mimeType,' +
+        'width=excluded.width,height=excluded.height,image=excluded.image')
+        .run(p.id, cover.revision, cover.mimeType, cover.width, cover.height, cover.bytes);
+    } else {
+      this.#sql('DELETE FROM projectCovers WHERE projectId=?').run(p.id);
+    }
+    this.#log(p.id, '更新项目「' + p.name + '」' + (cover ? '封面' : '封面，已恢复默认图'), p.leadId);
+    return { projectId: p.id, cover: cover && { ...cover, bytes: cover.bytes.length }, changed: true };
+  }
   #boss(m) {
     if (m.kind === 'project') return null;
     if (m.kind === 'lead') return this.#get('projects', m.projectId).leadId;
@@ -555,6 +747,46 @@ class Store {
       actor.kind === 'project' ||
       (actor.kind === 'lead' && m.kind === 'worker' && actor.departmentId === m.departmentId)
     );
+  }
+  #qualityWorker(member) {
+    return member.kind === 'worker' &&
+      this.#get('departments', member.departmentId, member.projectId).discipline === 'quality';
+  }
+  // Only explicit department disciplines route reviews. Never infer authority
+  // from a department name, a task title or the wording of a job description.
+  #reviewer(project, worker, requested) {
+    const dept = this.#get('departments', worker.departmentId, project.id);
+    const selected = requested ? this.#get('members', requested, project.id) : null;
+    check(selected?.id !== worker.id, '执行人不能验收自己的任务');
+    if (project.hasDevelopment === false || dept.discipline !== 'development' ||
+        !this.#sql("SELECT 1 FROM departments WHERE projectId=? AND discipline='quality' LIMIT 1").get(project.id))
+      return selected?.id ?? dept.leadId;
+    if (selected) {
+      check(this.#qualityWorker(selected), '研发原任务只指定一名质量组一线验收人。可省略 reviewerId 自动分配，无需另建验收任务。');
+      return selected.id;
+    }
+    // Reservations count before submission as well. Select inside the write
+    // transaction so a batch of assignments spreads across available reviewers.
+    const next = this.#sql(`
+      SELECT q.id FROM members q JOIN departments d ON d.id=q.departmentId
+      LEFT JOIN (SELECT reviewerId, count(*) AS pending FROM packs
+                 WHERE projectId=? AND status<>'done' GROUP BY reviewerId) w ON w.reviewerId=q.id
+      LEFT JOIN memberActivities a ON a.memberId=q.id AND a.expiresAt>?
+      WHERE q.projectId=? AND d.discipline='quality' AND q.kind='worker' AND q.id<>?
+      ORDER BY q.sessionId='', coalesce(w.pending, 0), (q.status='working' OR a.id IS NOT NULL), q.rowid LIMIT 1
+    `).get(project.id, now(), project.id, worker.id);
+    check(next, '质量组尚无一线验收人，请先用 createMember 补岗，再分配研发任务。');
+    return next.id;
+  }
+  #canAssignReview(project, pack, worker, actor, args) {
+    // A QA lead may choose a specialist within the assigned QA team. This
+    // grants no control over the developer's scope, work, or past decisions.
+    if (actor?.kind !== 'lead' || !args.reviewerId || pack.revision || project.hasDevelopment === false ||
+        !Object.keys(args).every((key) => ['actorId', 'packId', 'reviewerId'].includes(key)) ||
+        worker.kind !== 'worker' || this.#get('departments', worker.departmentId, project.id).discipline !== 'development' ||
+        this.#get('departments', actor.departmentId, project.id).discipline !== 'quality') return false;
+    return this.#get('members', pack.reviewerId, project.id).departmentId === actor.departmentId &&
+      this.#get('members', args.reviewerId, project.id).departmentId === actor.departmentId;
   }
   #hasActivities() {
     return !this.readOnly || !!this.#sql("SELECT 1 FROM sqlite_master WHERE name='memberActivities'").get();
@@ -709,10 +941,20 @@ class Store {
       this.#sql('UPDATE officeLimits SET maxHeavy=? WHERE id=1').run(maxHeavy);
       return this.#limits();
     }
-    if (op === 'list')
-      return actor
+    if (op === 'setProjectCover') return this.#setCover(a);
+    if (op === 'list') {
+      const projects = actor
         ? [this.#get('projects', actor.projectId)]
         : this.#all('SELECT * FROM projects ORDER BY rowid DESC');
+      if (this.#hasCovers()) {
+        const byId = new Map(projects.map((p) => [p.id, p]));
+        for (const { projectId, ...info } of this.#all('SELECT projectId,' + coverInfo + ' FROM projectCovers')) {
+          const item = byId.get(projectId);
+          if (item) item.cover = info;
+        }
+      }
+      return projects;
+    }
     if (op === 'getPack') return this.#get('packs', a.packId, actor?.projectId);
     if (op === 'inbox') {
       const m = this.#get('members', a.memberId);
@@ -721,6 +963,10 @@ class Store {
     }
     if (op === 'snapshot') {
       const project = this.#project(a.projectId, actor, false);
+      if (this.#hasCovers()) {
+        const cover = this.#sql('SELECT ' + coverInfo + ' FROM projectCovers WHERE projectId=?').get(project.id);
+        if (cover) project.cover = { ...cover };
+      }
       const select = (table, order = 'ASC') =>
         this.#all('SELECT * FROM ' + table + ' WHERE projectId=? ORDER BY rowid ' + order, project.id);
       const executionOnly = a.executionOnly === true;
@@ -780,6 +1026,7 @@ class Store {
       };
       if (isRoot) {
         if (has(a, 'hasDevelopment')) obj.hasDevelopment = bool(a.hasDevelopment, '包含研发');
+        if (has(a, 'hasArt')) obj.hasArt = bool(a.hasArt, '涉及美术');
         obj.maxActive = num(a.maxActive ?? 4, '最多同时工作的人数', 1, 100);
         obj.autoActive = !has(a, 'maxActive');
         obj.archived = false;
@@ -824,6 +1071,7 @@ class Store {
       let note = '更新' + (isRoot ? '项目' : '部门');
       if (isRoot) {
         if (has(a, 'hasDevelopment')) p.hasDevelopment = bool(a.hasDevelopment, '包含研发');
+        if (has(a, 'hasArt')) p.hasArt = bool(a.hasArt, '涉及美术');
         check(!p.archived || a.archived === false, '项目已归档，请先恢复项目');
         if (has(a, 'archived') && p.archived !== a.archived) {
           p.archived = bool(a.archived, '归档状态');
@@ -862,21 +1110,30 @@ class Store {
       return this.#transition(op, a, actor);
     if (op === 'report') {
       const m = this.#get('members', a.fromId);
-      this.#project(m.projectId, actor);
+      const project = this.#project(m.projectId, actor);
       check(!actor || actor.id === m.id, '不能代其他成员汇报');
+      // Older clients cache the report schema. Only the lead can opt in with
+      // this exact marker. Keep other members' ordinary reports unchanged.
+      const marker = '【任务完成】';
+      const legacy = !has(a, 'completed') && actor?.id === project.leadId &&
+        typeof a.text === 'string' && a.text.startsWith(marker);
+      const completed = legacy || (has(a, 'completed') && bool(a.completed, '完成汇报'));
+      if (completed)
+        check(actor?.id === project.leadId && m.kind === 'project', '只有项目负责人能提交完成汇报，actorId 和 fromId 均填项目负责人 ID');
       const r = this.#save('reports', {
         id: randomUUID(),
         projectId: m.projectId,
         fromId: m.id,
         toId: this.#boss(m),
+        ...(completed && { completed: true }),
         level: option(a.level ?? 'normal', ['normal', 'important', 'urgent'], '汇报等级'),
-        text: string(a.text, '汇报内容', 4000, true),
+        text: string(legacy ? a.text.slice(marker.length) : a.text, '汇报内容', 4000, true),
         read: false,
         createdAt: now(),
       });
       this.#log(
         m.projectId,
-        m.name + '向' + (r.toId ? this.#get('members', r.toId).name : '用户') + '提交汇报',
+        m.name + '向' + (r.toId ? this.#get('members', r.toId).name : '用户') + (completed ? '提交任务完成汇报' : '提交汇报'),
         m.id,
       );
       return r;
@@ -1021,14 +1278,16 @@ class Store {
       if (op === 'progress') {
         this.#sql('UPDATE memberActivities SET note=?,updatedAt=?,expiresAt=? WHERE id=?')
           .run(note, updatedAt, expiresAt, current.id);
-        this.#log(p.id, actor.name + ' · ' + activityLabels[current.kind] + ' · ' + note, actor.id, current.packId);
+        this.#log(p.id, actor.name + ' · ' + activityLabels[current.kind] + ' · ' + note, actor.id, current.packId,
+          current.packId && { kind: 'reviewing', expiresAt });
         return this.#showActivity(actor, this.#activity(actor.id));
       }
       check(op !== 'finish' || current.kind !== 'review', '验收完成请用 reviewPack 提交结论，暂时停止请用 pause');
       this.#sql('DELETE FROM memberActivities WHERE id=?').run(current.id);
       const action = op === 'pause' ? '暂停' : '完成';
       this.#log(p.id, actor.name + action + (current.title ? '验收「' + current.title + '」' :
-        current.kind === 'coordinate' ? '协调' : '整理汇报') + (note ? ' · ' + note : ''), actor.id, current.packId);
+        current.kind === 'coordinate' ? '协调' : '整理汇报') + (note ? ' · ' + note : ''), actor.id, current.packId,
+        current.packId && { kind: 'paused' });
       return actor;
     }
     let pack;
@@ -1056,7 +1315,8 @@ class Store {
       note, startedAt: updatedAt, updatedAt, expiresAt,
     });
     const what = pack ? '验收「' + pack.title + '」第 ' + pack.revision + ' 版' : op === 'coordinate' ? '协调' : '整理汇报';
-    this.#log(p.id, actor.name + '开始' + what + (note ? ' · ' + note : ''), actor.id, pack?.id);
+    this.#log(p.id, actor.name + '开始' + what + (note ? ' · ' + note : ''), actor.id, pack?.id,
+      pack && { kind: 'reviewing', expiresAt });
     return this.#showActivity(actor, this.#activity(actor.id));
   }
   #member(op, a, actor) {
@@ -1067,7 +1327,6 @@ class Store {
           name: '',
           role: '',
           kind: 'worker',
-          effort: 'xhigh',
           sessionId: '',
           status: 'idle',
           description: '',
@@ -1077,6 +1336,7 @@ class Store {
       const dept = this.#get('departments', a.departmentId);
       m.projectId = dept.projectId;
       m.departmentId = dept.id;
+      m.effort = dept.discipline === 'art' ? 'high' : 'xhigh';
     }
     const p = this.#project(m.projectId, actor);
     check(this.#manages(actor, m) || actor.id === m.id, '仅负责人或成员本人可修改');
@@ -1098,6 +1358,8 @@ class Store {
       check(m.kind === 'worker', '负责人不能调岗');
       check(!actor || actor.kind === 'project', '调岗需要项目负责人操作');
       check(!working, '执行中的成员不能调岗');
+      check(!this.#sql('SELECT 1 FROM packs WHERE assigneeId=? AND scopeRequestId IS NOT NULL').get(m.id),
+        '请先答复该成员待确认的任务范围，再调整所属部门');
       const oldBoss = this.#boss(m);
       m.departmentId = this.#get('departments', a.departmentId, p.id).id;
       const affected = this.#all(
@@ -1105,10 +1367,9 @@ class Store {
         m.id,
         oldBoss,
       );
-      const newBoss = this.#boss(m);
       for (const row of affected) {
         this.#sql('UPDATE packs SET reviewerId=?,updatedAt=? WHERE id=?').run(
-          newBoss,
+          this.#reviewer(p, m),
           modified(row.updatedAt),
           row.id,
         );
@@ -1137,6 +1398,9 @@ class Store {
       : previousEffort !== m.effort ? ' · 建议推理强度 ' + previousEffort + ' → ' + m.effort : '';
     const event = (create ? '新增成员' : '更新成员') + '「' + m.name + '」 · ' + m.role + effortNote;
     this.#log(p.id, a.status === 'working' ? m.name + '开始工作' : event, m.id);
+    if (m.kind === 'worker' && has(a, 'effort') && m.effort !== 'xhigh' &&
+        this.#get('departments', m.departmentId, p.id).discipline === 'development')
+      m.effortHint = '如为一线开发岗，请核对是否有意覆盖 xhigh。纯整理可用 medium。登记不会自动调整外部会话。';
     return this.#showActivity(m, activity);
   }
   #dependencies(p, ids, id) {
@@ -1181,14 +1445,35 @@ class Store {
     const previous = create ? null : this.#get('members', w.assigneeId, p.id);
     // Only assignments from before the worker-only rule can need this transfer.
     const legacy = previous && previous.kind !== 'worker';
+    const choosingReviewer = previous && !this.#manages(actor, previous) &&
+      this.#canAssignReview(p, w, previous, actor, a);
     if (previous)
-      check(this.#manages(actor, previous) || (legacy && actor.id === previous.id), '仅负责人可调整任务');
+      check(this.#manages(actor, previous) || choosingReviewer || (legacy && actor.id === previous.id), '仅负责人可调整任务');
     const m = this.#get('members', create || has(a, 'assigneeId') ? a.assigneeId : w.assigneeId, p.id);
     // An editable pack with a previous submission is a returned assignment,
     // including when its author is temporarily blocked during corrections.
     if (!legacy && w.revision > 0) check(w.assigneeId === m.id, '请将原任务退回原执行人修改，验收人不得接手');
     check(m.kind === 'worker', workerOnly);
-    check(this.#manages(actor, m), '仅负责人可分派本部门任务');
+    check(this.#manages(actor, m) || choosingReviewer, '仅负责人可分派本部门任务');
+    if (has(a, 'expectedUpdatedAt')) check(w.updatedAt === a.expectedUpdatedAt, '任务内容已变更，请重新核对范围');
+    const settingScope = has(a, 'writeScope') || has(a, 'readOnlyScope');
+    const resolving = !!w.scopeRequestId && settingScope;
+    if (w.scopeRequestId) check(w.assigneeId === m.id, '请先明确原任务范围，再调整执行人');
+    if (a.requireScope || settingScope) {
+      check(has(a, 'writeScope') && has(a, 'readOnlyScope'),
+        '派工需同时写明 writeScope（可修改范围）和 readOnlyScope（只读范围）。禁止写入时可修改范围填“无”。旧客户端可在 description 末尾分两行写“可修改范围：…”和“只读范围：…”。');
+      check(actor && this.#manages(actor, m), '设置任务范围须传项目负责人或所属部门主管的 actorId');
+      w.writeScope = string(a.writeScope, '可修改范围', 500, true);
+      w.readOnlyScope = string(a.readOnlyScope, '只读范围', 500, true);
+      check(w.writeScope !== w.readOnlyScope || w.writeScope === '无', '可修改范围和只读范围不能相同');
+      if (resolving) {
+        this.#sql('UPDATE reports SET read=1 WHERE id=? AND toId=?').run(w.scopeRequestId, actor.id);
+        w.scopeRequestId = null;
+        w.feedback = w.reworkFeedback;
+        w.reworkFeedback = '';
+        w.status = w.revision ? 'rework' : 'todo';
+      }
+    }
     if (legacy) {
       // Release of a running slot must happen separately through blockPack.
       // Preserve history, output, dependencies, revision and review feedback.
@@ -1199,8 +1484,9 @@ class Store {
       w.status = w.revision ? 'rework' : 'todo';
     }
     if (create || has(a, 'reviewerId') || w.assigneeId !== m.id) {
-      w.reviewerId = a.reviewerId ? this.#get('members', a.reviewerId, p.id).id : this.#boss(m);
-      check(w.reviewerId !== m.id, '执行人不能验收自己的任务');
+      const reviewerId = this.#reviewer(p, m, a.reviewerId);
+      if (choosingReviewer && w.reviewerId === reviewerId) return w;
+      w.reviewerId = reviewerId;
     }
     w.assigneeId = m.id;
     if (create || has(a, 'title')) w.title = string(a.title, '任务名称', 256, true);
@@ -1208,7 +1494,7 @@ class Store {
     if (has(a, 'description')) w.description = string(a.description, '工作说明');
     if (has(a, 'phases')) {
       check(actor, '设置任务阶段须传负责人的 actorId');
-      check(!w.phase || (w.phase === w.phases[0] && !w.progress && w.status !== 'blocked'), '阶段计划已在执行，不能重置');
+      check(!w.phase || (w.phase === w.phases[0] && !w.progress && w.status !== 'blocked' && !resolving), '阶段计划已在执行，不能重置');
       check(Array.isArray(a.phases) && a.phases.length > 0, '阶段计划不能为空');
       const plan = a.phases.map((v) => option(v, Object.keys(phases), '阶段'));
       check(new Set(plan).size === plan.length, '阶段不能重复');
@@ -1225,9 +1511,42 @@ class Store {
     w.updatedAt = modified(w.updatedAt);
     this.#save('packs', w, !create);
     const action = create ? '分配任务' : legacy ? previous.name + '移交任务' : '调整任务';
-    const plan = has(a, 'phases') ? ' · ' + w.phases.map((x) => phases[x]).join(' → ') : '';
-    this.#log(p.id, action + '「' + w.title + '」 · ' + m.name + plan, m.id, w.id);
+    const plan = (has(a, 'phases') ? ' · ' + w.phases.map((x) => phases[x]).join(' → ') : '') +
+      (resolving ? ' · 已确认可修改和只读范围' : settingScope ? ' · 已注明可修改和只读范围' : '');
+    if (choosingReviewer)
+      this.#log(p.id, actor.name + '指定' + this.#get('members', w.reviewerId, p.id).name + '验收「' + w.title + '」', actor.id, w.id);
+    else this.#log(p.id, action + '「' + w.title + '」 · ' + m.name + plan, m.id, w.id, {
+      kind: 'plan', ...(create || has(a, 'dependsOn') ? { dependsOn: w.dependsOn } : {}),
+      ...(resolving || legacy ? { cleared: true } : {}),
+    });
     return w;
+  }
+  // Asking before starting must not claim a slot. During execution pause the
+  // original pack and retain any rework feedback until a manager clarifies it.
+  #requestScope(w, m, a) {
+    check(m.kind === 'worker' && m.id === a.actorId, '仅原一线执行人可请主管确认范围');
+    const toId = this.#boss(m);
+    check(toId, '找不到直属主管，请核对成员归属');
+    const next = '已提交直属主管的收件箱，未唤醒会话。暂停本任务，不重复汇报、不轮询、不直接询问用户。主管用 updatePack 明确两项范围后，由原执行人重新申请 startPack。';
+    if (w.scopeRequestId) return { ...w, toId, next };
+    check(['todo', 'working', 'rework'].includes(w.status),
+      '仅待开始、进行中或待修改的任务可请求确认范围。其他歧义用 report 告知直属主管，不直接询问用户。');
+    const question = string(a.reason, '待确认的问题', 4000, true);
+    const r = this.#save('reports', {
+      id: randomUUID(), projectId: w.projectId, fromId: m.id, toId, level: 'important',
+      text: ('请确认「' + w.title + '」的可修改和只读范围（' + w.id + '）。' + question).slice(0, 4000),
+      read: false, createdAt: now(),
+    });
+    if (w.status === 'working') this.#sql("UPDATE members SET status='waiting' WHERE id=?").run(m.id);
+    w.reworkFeedback = w.feedback;
+    w.feedback = question;
+    w.scopeRequestId = r.id;
+    w.status = 'blocked';
+    w.updatedAt = modified(w.updatedAt);
+    this.#save('packs', w, true);
+    this.#log(w.projectId, '「' + w.title + '」受阻 · 等待直属主管确认范围 · ' + question, m.id, w.id,
+      { kind: 'scope', toId });
+    return { ...w, toId, next };
   }
   #transition(op, a, actor) {
     const w = this.#get('packs', a.packId);
@@ -1243,6 +1562,10 @@ class Store {
       !actor || actor.id === who,
       reviewing ? '仅指定验收人可验收' : '仅执行人可操作任务。项目负责人和主管请下派给一线成员，不代修。',
     );
+    if (op === 'blockPack' && a.needsClarification === true) {
+      check(!has(a, 'waitingForMemberId'), '确认范围会自动交直属主管，无需指定等待对象');
+      return this.#requestScope(w, m, a);
+    }
     if (!reviewing && op !== 'blockPack' && m.kind !== 'worker') {
       throw new Error(
         workerOnly +
@@ -1252,8 +1575,10 @@ class Store {
       );
     }
     const title = '「' + w.title + '」';
-    let event;
+    let event, waitInfo;
     if (op === 'startPack') {
+      waitInfo = { kind: 'started' };
+      check(!w.scopeRequestId, '正等待主管确认范围。先由主管用 updatePack 明确 writeScope 和 readOnlyScope，不重复询问或直接联系用户。');
       check(!this.#activity(m.id), '成员已登记其他工作，请先完成或暂停');
       check(['todo', 'rework', 'blocked'].includes(w.status), '只有待开始、待修改或受阻的任务可以开始');
       // Recheck the exact active versions in the same transaction that claims the slot.
@@ -1357,7 +1682,10 @@ class Store {
       w.status = 'working';
       m.status = 'working';
     } else if (reviewing) {
+      check(w.status !== 'done', '该任务已通过验收，无需重复签收。仅补充证据时用 report 注明原任务和版本。');
       check(w.status === 'review', '只有待验收的任务可以验收');
+      if (actor && this.#qualityWorker(actor))
+        check(has(a, 'expectedRevision'), '质量组验收请传本次交付的 expectedRevision，先核对原任务和实际版本');
       const activity = w.reviewerId && this.#activity(w.reviewerId);
       if (activity?.kind === 'review') {
         check(activity.packId === w.id && activity.revision === w.revision, '请先结束当前登记的验收');
@@ -1372,6 +1700,7 @@ class Store {
       this.#sql('DELETE FROM memberActivities WHERE memberId=? AND packId=? AND revision=?')
         .run(w.reviewerId, w.id, w.revision);
       w.status = accept ? 'done' : 'rework';
+      waitInfo = { kind: accept ? 'accepted' : 'returned' };
       if (!accept && w.phases) enterPhase(w, w.phases[0]);
       w.progress = accept ? 100 : 0;
       event =
@@ -1410,7 +1739,17 @@ class Store {
           event = title + '进度 ' + w.progress + '% · ' + phases[previous] + '完成，' +
             (w.status === 'working' ? '已进入' : '等待启动') + phases[next] + (note ? ' · ' + note : '');
         } else check(!a.pauseAfterPhase, '暂停交接时请同时指定 nextPhase');
+        // Keep the plan on this progress event only. Older readers can display
+        // the same line in history without a schema change or a second event.
+        const nextAction = string(a.nextAction, '下一步', 120).replace(/\s+/gu, ' ');
+        if (nextAction) event += '\n下一步 · ' + nextAction;
       } else if (op === 'blockPack') {
+        waitInfo = { kind: 'blocked' };
+        if (has(a, 'waitingForMemberId')) {
+          const target = this.#get('members', a.waitingForMemberId, p.id);
+          check(target.id !== m.id, '等待对象不能是执行人自己');
+          waitInfo.toId = target.id;
+        }
         // Keep the reviewer's instructions across a block/resume cycle.
         w.reworkFeedback = w.feedback;
         w.feedback = string(a.reason, '受阻原因', 4000, true);
@@ -1421,6 +1760,13 @@ class Store {
         check(!w.phase || w.phase === w.phases.at(-1), '还有未完成的阶段，请按计划切换阶段后再提交');
         w.output = string(a.output, '交付成果', 60000, true);
         w.revision++;
+        waitInfo = { kind: 'submitted', reviewerId: w.reviewerId, revision: w.revision };
+        // Evidence is a display hint, never a scheduling or acceptance gate.
+        if (has(a, 'evidencePackId')) {
+          const source = this.#get('packs', a.evidencePackId, p.id);
+          check(source.id !== w.id, '验收材料应来自另一项任务');
+          if (!['review', 'done'].includes(source.status)) waitInfo.evidencePackId = source.id;
+        }
         w.feedback = '';
         w.progress = 99;
         w.status = 'review';
@@ -1430,8 +1776,16 @@ class Store {
     }
     w.updatedAt = modified(w.updatedAt);
     this.#sql('UPDATE members SET status=? WHERE id=?').run(m.status, m.id);
-    this.#log(p.id, event, who, w.id);
+    this.#log(p.id, event, who, w.id, waitInfo);
     this.#save('packs', w, true);
+    if (op === 'startPack') {
+      return {
+        ...w,
+        supervisorId: this.#boss(m),
+        scopeHint: (w.writeScope ? '只改可修改范围内的内容，只读材料不可写。' : '旧任务先核对原授权，未写明不等于允许写入。') +
+          '范围有歧义先停相关操作，blockPack 传 needsClarification=true 和 reason 请直属主管确认。旧客户端的 reason 以“范围待确认 · ”开头。不直接询问用户。',
+      };
+    }
     if (op === 'progressPack' && has(a, 'nextPhase')) {
       const requiresStart = w.status !== 'working';
       return {
@@ -1459,7 +1813,7 @@ class Store {
           memberId: m.id,
           sessionId: m.sessionId,
           thinking: m.effort,
-          next: '验收人不要代修。按 dispatch 将原任务和修改要求交回原执行人，待其提交新版后复验。',
+          next: '验收人不要代修。按 dispatch 将原任务交回原执行人。分列可修改和只读范围，验收反馈不能扩大授权。新版由原验收人复验缺陷和受影响路径，按风险补测。',
         },
       };
     }

@@ -371,37 +371,16 @@ h3 {
 }
 .brand {
   display: flex;
+  flex-shrink: 0;
   gap: 9px;
   align-items: center;
   letter-spacing: -0.7px;
   font-weight: 660;
   font-size: 19px;
-  margin-right: 5px;
+  margin-right: 29px;
 }
-.brand:after {
-  content: '';
-  height: 20px;
-  width: 1px;
-  background: var(--edge);
-  margin-left: 14px;
-}
-.project-name {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-weight: 550;
-  padding: 5px 6px;
-  border-radius: 6px;
-  font-size: 14px;
-  max-width: 26vw;
-}
-.project-name:hover,
 .findbtn:hover {
   background: var(--front);
-}
-.project-name svg {
-  flex-shrink: 0;
-  color: var(--mute);
 }
 .sample,
 .count,
@@ -1213,6 +1192,12 @@ button:has(> .work-sheen) {
   object-fit: cover;
   image-rendering: pixelated;
 }
+.project-cover {
+  aspect-ratio: 3 / 1;
+  object-position: center;
+  image-rendering: auto;
+  background: var(--frame);
+}
 .scenery {
   border-radius: 10px;
   overflow: hidden;
@@ -1928,6 +1913,10 @@ dialog .task-detail {
 }
 .report:has(.report-text i) {
   border-left: 3px solid var(--badge);
+}
+.report:focus {
+  background: var(--tint);
+  outline: none;
 }
 .projects-grid {
   display: grid;

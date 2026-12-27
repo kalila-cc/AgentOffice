@@ -11,6 +11,7 @@ import {
   WarningCircle,
   Moon,
   Hourglass,
+  MagnifyingGlass,
   CircleDashed,
   Folders,
   TreeStructure,
@@ -28,6 +29,19 @@ import {
 
 export const Context = createContext(null);
 export const useDesk = () => useContext(Context);
+// Save controls, not snapshots. Inactive projects don't need a mounted page.
+export function useViewState(key, initial) {
+  const { memory, tabs, page } = useDesk();
+  const name = tabs.active + ':' + page + ':' + key;
+  const [value, setValue] = React.useState(() => {
+    if (memory.has(name)) return memory.get(name);
+    return typeof initial === 'function' ? initial() : initial;
+  });
+  React.useLayoutEffect(() => {
+    memory.set(name, value);
+  }, [memory, name, value]);
+  return [value, setValue];
+}
 export const stateNames = {
   sleeping: '休眠',
   waiting: '等待中',
@@ -179,6 +193,9 @@ function MemberActivity({ memberId, value }) {
   );
 }
 export function Status({ value, memberId, task, activity }) {
+  const reviewHint = task?.status === 'review'
+    ? task.reviewing ? '验收人已开始检查这项任务' : '尚未收到这项任务的验收开始记录'
+    : undefined;
   const I = {
     sleeping: Moon,
     waiting: Hourglass,
@@ -186,10 +203,10 @@ export function Status({ value, memberId, task, activity }) {
     blocked: WarningCircle,
     rework: ClockClockwise,
     done: Check,
-    review: Hourglass,
+    review: task?.reviewing ? MagnifyingGlass : Hourglass,
   }[value];
   return (
-    <span className={'status s-' + value}>
+    <span className={'status s-' + value} title={reviewHint}>
       {memberId && (value === 'working' || value === 'waiting') ? (
         <MemberActivity memberId={memberId} value={value} />
       ) : I ? (
@@ -248,9 +265,16 @@ const sentences = new Intl.Segmenter('zh-CN', { granularity: 'sentence' });
 function latestProgress(p, events) {
   // Events are newest first, including updates that keep the same percentage.
   const prefix = '「' + p.title + '」进度 ' + p.progress + '%';
-  const event = events.find((e) => e.packId === p.id && e.memberId === p.assigneeId && e.text.startsWith(prefix));
-  if (!event) return;
-  const note = event.text.slice(prefix.length).replace(/^ · /, '');
+  const restart = '开始返工「' + p.title + '」';
+  const event = events.find((e) => e.packId === p.id && e.memberId === p.assigneeId &&
+    (e.text.startsWith(prefix) || (p.revision && e.text.includes(restart))));
+  if (!event?.text.startsWith(prefix)) return;
+  const body = event.text.slice(prefix.length).replace(/^ · /, '');
+  // Split the explicit action before shortening the note. Never infer an action
+  // from an arbitrary second sentence or borrow one from an older report.
+  const actionLine = /(?:^|\n|(?<=[。！？]))下一步(?: · |[：:])[ \t]*([^\r\n]+)$/u.exec(body);
+  const nextAction = actionLine?.[1].trim();
+  const note = actionLine ? body.slice(0, actionLine.index).trimEnd() : body;
   // Only strip an automatic transition matching this task's actual phase plan.
   let text = note;
   let fallback = '';
@@ -262,13 +286,13 @@ function latestProgress(p, events) {
       if (note !== transition && !note.startsWith(transition + ' · ')) continue;
       // A working task has already passed this checkpoint. Use its start time
       // and leave the pre-start note, including its tooltip, in history only.
-      if (action === '等待启动') return { note: phaseNames[previous] + '已完成，' + phaseNames[p.phase] + '已开始。' };
+      if (action === '等待启动') return { note: phaseNames[previous] + '已完成，' + phaseNames[p.phase] + '已开始。', nextAction };
       text = note.slice(transition.length).replace(/^ · /, '');
       fallback = phaseNames[previous] + '完成，已进入' + phaseNames[p.phase];
       break;
     }
   }
-  return { note, preview: shortExcerpt(text, 32, fallback), createdAt: event.createdAt };
+  return { note, preview: shortExcerpt(text, 32, fallback), nextAction, createdAt: event.createdAt };
 }
 
 // Show consecutive sentences from the original. Do not rewrite the author's conclusions.
@@ -290,7 +314,12 @@ export function shortExcerpt(text, limit, fallback = '') {
 function LatestUpdate({ p }) {
   const { data, byId } = useDesk();
   const review = p.reviewing && byId[p.reviewerId]?.activity;
-  const progress = p.status === 'working' && latestProgress(p, data.events);
+  const working = p.status === 'working';
+  const latest = working || resuming(p) ? latestProgress(p, data.events) : undefined;
+  const progress = working ? latest : undefined;
+  const phaseIndex = working && p.phase ? p.phases.indexOf(p.phase) : -1;
+  const nextPhase = phaseIndex >= 0 && phaseNames[p.phases[phaseIndex + 1]];
+  const plan = latest?.nextAction || nextPhase;
   let note = '';
   if (p.status === 'blocked' || p.status === 'rework') note = p.feedback;
   if (p.status === 'review') {
@@ -311,6 +340,12 @@ function LatestUpdate({ p }) {
       {note && (
         <span className="line-clamp-2 mt-1.5 leading-relaxed break-words" title={note}>
           {review ? shortExcerpt(note, 32) : progress?.preview || note}
+        </span>
+      )}
+      {plan && (
+        <span className="mt-1.5 flex items-baseline gap-2 leading-relaxed">
+          <span className="shrink-0 font-medium text-[var(--accent)]">{latest?.nextAction ? '下一步' : '下一阶段'}</span>
+          <span className="line-clamp-2 min-w-0 break-words text-[var(--ink)]" title={plan}>{plan}</span>
         </span>
       )}
     </span>

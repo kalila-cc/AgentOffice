@@ -18,11 +18,13 @@ const ready = { jsonrpc: '2.0', method: 'notifications/initialized' };
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(__dirname, 'mcp test '));
   const file = path.join(dir, 'office.sqlite');
+  const cleanup = [];
   t.after(() => {
+    for (const close of cleanup) close();
     for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(file + suffix, { force: true });
     fs.rmdirSync(dir);
   });
-  return { file, options: { windowsHide: true, env: { ...process.env, AGENTOFFICE_DB: file } } };
+  return { file, cleanup, options: { windowsHide: true, env: { ...process.env, AGENTOFFICE_DB: file } } };
 }
 
 test('stdio 协议协商、错误恢复、通知不写入、发现工具无需连接数据库', (t) => {
@@ -61,16 +63,37 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     const tools = responses[4].result.tools;
     assert.match(responses[2].result.instructions, /guide/);
     assert.match(responses[2].result.instructions, /质量组.*架构组/);
+    assert.match(responses[2].result.instructions, /研发自检.*质量组一人.*上级只抽看/);
+    const tool = (name) => tools.find((t) => t.name === name);
+    assert.match(tool('createPack').description, /质量组一线.*勿另开/);
+    assert.match(tool('createPack').description, /writeScope.*readOnlyScope/);
+    assert.equal(tool('createPack').inputSchema.properties.writeScope.maxLength, 500);
+    assert.equal(tool('updatePack').inputSchema.properties.readOnlyScope.maxLength, 500);
+    assert.equal(tool('blockPack').inputSchema.properties.needsClarification.type, 'boolean');
+    assert.match(tool('startPack').description, /直属主管确认.*不直接询问用户/);
+    assert.match(tool('updatePack').description, /质量主管.*只改 reviewerId/);
+    assert.match(tool('submitPack').inputSchema.properties.output.description, /版本.*证据.*未测/);
+    assert.match(tool('reviewPack').description, /同版.*按风险.*小修.*上级只抽查/);
+    assert.match(tool('updateMember').inputSchema.properties.note.description, /reviewPack.feedback/);
+    assert.match(tool('report').description, /不层层签收/);
+    assert.equal(tool('report').inputSchema.properties.completed.type, 'boolean');
+    assert.match(tool('report').description, /仅项目负责人.*completed=true/);
     assert.match(responses[2].result.instructions, /新增职能优先独立建组.*后续新增成员.*不重复确认/);
     assert.match(tools.find((t) => t.name === 'updateDepartment').description, /原部门更名.*createDepartment/);
     assert.match(tools.find((t) => t.name === 'createDepartment').description, /职责一致.*独立性.*复用/);
     assert.match(tools.find((t) => t.name === 'createMember').description, /授权范围内.*不重复确认/);
-    for (const name of ['createProject', 'updateProject'])
+    assert.match(responses[2].result.instructions, /建议设独立美术组.*discipline=art.*默认 high/);
+    for (const name of ['createProject', 'updateProject']) {
       assert.equal(tools.find((t) => t.name === name).inputSchema.properties.hasDevelopment.type, 'boolean');
+      assert.equal(tool(name).inputSchema.properties.hasArt.type, 'boolean');
+    }
     for (const name of ['createDepartment', 'updateDepartment'])
       assert.deepEqual(tools.find((t) => t.name === name).inputSchema.properties.discipline.enum,
-        ['auto', 'development', 'quality', 'architecture', 'other']);
-    assert.equal(tools.length, 24);
+        ['auto', 'development', 'quality', 'architecture', 'art', 'other']);
+    assert.match(tool('createMember').description, /美术组默认 high/);
+    assert.equal(tools.length, 25);
+    assert.deepEqual(tool('setProjectCover').inputSchema.required, ['projectId', 'actorId']);
+    assert.equal(tool('setProjectCover').annotations.readOnlyHint, false);
     assert.equal(new Set(tools.map((x) => x.name)).size, tools.length);
     for (const tool of ['guide', 'status', 'changes', 'context', 'heavyLog'])
       assert.equal(tools.find((t) => t.name === tool).annotations.readOnlyHint, true);
@@ -154,7 +177,10 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
   const fields = discovery.tools.find((tool) => tool.name === 'updateMember').inputSchema.properties;
   assert.deepEqual(fields.activity.enum, ['review', 'coordinate', 'report', 'progress', 'pause', 'finish']);
   assert.ok(fields.activityId && fields.note && fields.packId && fields.expectedRevision);
-  const progress = discovery.tools.find((tool) => tool.name === 'progressPack').inputSchema.properties;
+  const progressSchema = discovery.tools.find((tool) => tool.name === 'progressPack').inputSchema;
+  const progress = progressSchema.properties;
+  assert.equal(progressSchema.required.includes('nextAction'), false);
+  assert.match(progress.nextAction.description, /具体.*仅展示/);
   for (const field of [fields.note, progress.note]) assert.match(field.description, /1–2 句.*32 字/);
   assert.match(progress.note.description, /nextPhase.*只写已完成的事.*等待放行/);
   const report = discovery.tools.find((tool) => tool.name === 'report');
@@ -174,8 +200,18 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual({ topic, title }, directory.topics[i]);
     if (['workflow', 'worker', 'review', 'workload'].includes(topic)) assert.match(content, /1–2 句.*32 字/);
-    if (['workflow', 'worker', 'workload'].includes(topic)) assert.match(content, /只写已完成的事.*等待放行/);
+    if (['workflow', 'worker', 'workload'].includes(topic)) {
+      assert.match(content, /只写已完成的事.*等待放行/);
+      assert.match(content, /nextAction/);
+    }
     if (['workflow', 'reporting'].includes(topic)) assert.match(content, /1–2 句.*60 字/);
+    if (['project', 'department', 'review', 'worker'].includes(topic)) {
+      assert.match(content, /writeScope/);
+      assert.match(content, /readOnlyScope/);
+      assert.match(content, /直属主管/);
+    }
+    if (topic === 'worker') assert.match(content, /needsClarification[\s\S]*范围待确认 · /);
+    if (topic === 'department') assert.match(content, /scopeRequestId.*updatePack/);
     if (['project', 'department', 'review'].includes(topic)) {
       assert.match(content, /一线成员/);
       assert.match(content, /不直接改工程|不可亲自修|不代修/);
@@ -189,7 +225,10 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     }
     if (['project', 'department', 'sessions'].includes(topic)) {
       for (const term of ['xhigh', 'thinking', 'medium', '质量组和架构组']) assert.ok(content.includes(term), term);
+      assert.match(content, /美术组.*`high`/);
     }
+    if (topic === 'project') assert.match(content, /hasArt:true.*discipline:"art".*status.art/);
+    if (topic === 'department') assert.match(content, /"角色设计师","effort":"high"/);
     if (topic === 'sessions') {
       assert.match(content, /create_thread.*send_message_to_thread/);
       assert.match(content, /后续新增成员.*新部门和原部门.*不重复确认/);
@@ -208,7 +247,12 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     if (topic === 'engineering') {
       for (const term of ['reviewerId', 'expectedRevision', '原工程师', '复用', '磁盘', 'saveContext'])
         assert.ok(content.includes(term), term);
+      assert.match(content, /普通小修和例行收尾.*版本.*路径.*正式产物.*逐文件/);
     }
+    if (['project', 'department', 'review', 'reporting', 'engineering'].includes(topic))
+      assert.match(content, /抽看整体.*补验/);
+    if (['engineering', 'review', 'worker'].includes(topic))
+      assert.match(content, /质量组一人.*原任务|原任务.*质量组一人/);
     if (topic === 'review') {
       assert.match(content, /公共模块/);
       assert.match(content, /needsDelegation/);
@@ -221,6 +265,176 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     }
   }
   assert.equal(fs.existsSync(file), false);
+});
+
+test('完成通知只接收项目负责人明确标记的最终汇报，普通、紧急和成员汇报均不触发', (t) => {
+  const { Store } = require('../core/store.cjs');
+  const { invoke } = require('../bridge/tools.cjs');
+  const { completionFeed } = require('../core/notifications.cjs');
+  const { file, cleanup } = fixture(t);
+  const db = new Store(file);
+  const viewer = new Store(file, { readOnly: true });
+  cleanup.push(() => viewer.close(), () => db.close());
+  const a = db.call('createProject', { name: '夜航', leadName: '星河' });
+  const b = db.call('createProject', { name: '渡口', leadName: '小舟' });
+  const dept = db.call('createDepartment', { projectId: a.id, name: '绘制' });
+  const worker = db.call('createMember', { departmentId: dept.id, role: '设计师', name: '阿青' });
+  const send = (fromId, extra) => invoke(db, 'report', { actorId: fromId, fromId, text: '已完成', ...extra });
+  const check = completionFeed(viewer.db);
+  assert.match(invoke(db, 'status', { projectId: a.id, memberId: a.leadId }).delegation.completion, /completed=true/);
+  for (const fromId of [dept.leadId, worker.id]) {
+    send(fromId);
+    const ordinary = send(fromId, { text: '【任务完成】已交付主管' });
+    assert.equal(ordinary.text, '【任务完成】已交付主管');
+    assert.equal(ordinary.completed, undefined);
+    assert.throws(() => send(fromId, { completed: true }), /项目负责人/);
+  }
+  assert.throws(() => db.call('report', { fromId: a.leadId, text: '交付', completed: true }), /项目负责人/);
+  assert.throws(() => send(a.leadId, { completed: true, actorId: dept.leadId }), /其他成员/);
+  assert.throws(() => send(a.leadId, { completed: 'true' }), /类型/);
+  assert.throws(() => send(a.leadId, { text: '【任务完成】' }), /汇报内容/);
+  send(a.leadId, { level: 'urgent', text: '测试已完成，等待核对。' });
+  send(a.leadId, { completed: false, text: '【任务完成】示例' });
+  send(a.leadId, { text: '稍后才发【任务完成】' });
+  const self = { actorId: a.leadId, memberId: a.leadId };
+  const { activity } = invoke(db, 'updateMember', { ...self, activity: 'coordinate' });
+  invoke(db, 'updateMember', { ...self, activity: 'finish', activityId: activity.id });
+  assert.deepEqual(check(viewer.db), []);
+  const r = send(a.leadId, { completed: true, text: '航线已验证。' });
+  const other = send(b.leadId, { text: '【任务完成】 码头已交付。' });
+  assert.equal(other.text, '码头已交付。');
+  assert.deepEqual(check(viewer.db).map((n) => [n.projectName, n.ownerName, n.id]),
+    [['夜航', '星河', r.id], ['渡口', '小舟', other.id]]);
+  assert.deepEqual(check(viewer.db), []);
+  assert.deepEqual(completionFeed(viewer.db)(viewer.db), []);
+  const receipt = invoke(viewer, 'snapshot', { projectId: a.id, view: 'reports' }).items[0];
+  assert.equal(receipt.completed, true);
+  assert.equal(receipt.read, false);
+  send(b.leadId, { completed: true });
+  db.call('updateProject', { projectId: b.id, archived: true });
+  assert.deepEqual(check(viewer.db), []);
+});
+
+test('通知跳过旧库记录，在原只读连接上识别 MCP 迁移后新增的完成汇报', (t) => {
+  const { Store } = require('../core/store.cjs');
+  const { completionFeed } = require('../core/notifications.cjs');
+  const { file, cleanup } = fixture(t);
+  const old = new Store(file);
+  const { leadId } = old.call('createProject', { name: '雨巷' });
+  const args = { actorId: leadId, fromId: leadId, text: '历史汇报' };
+  old.call('report', args);
+  old.db.exec('ALTER TABLE reports DROP COLUMN completed');
+  const viewer = new Store(file, { readOnly: true });
+  cleanup.push(() => viewer.close());
+  const check = completionFeed(viewer.db);
+  old.call('report', args);
+  assert.deepEqual(check(viewer.db), []);
+  old.close();
+  const db = new Store(file);
+  cleanup.push(() => db.close());
+  db.call('report', { ...args, text: '新汇报', completed: true });
+  assert.deepEqual(check(viewer.db).map((r) => r.text), ['新汇报']);
+});
+
+test('封面通过 MCP 导入原图，读取只返回元数据，重复设置与清除不重复记录', (t) => {
+  const { Store } = require('../core/store.cjs');
+  const { server } = require('../bridge/mcp.cjs');
+  const { file, cleanup } = fixture(t);
+  const db = new Store(file);
+  const rpc = server(db);
+  const read = new Store(file, { readOnly: true });
+  const imagePath = path.join(path.dirname(file), '本机 封面.png');
+  cleanup.push(() => {
+    read.close();
+    rpc.close();
+    fs.rmSync(imagePath, { force: true });
+  });
+  const call = (name, args) => {
+    const response = rpc.receive(JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args },
+    })).result;
+    if (response.isError) throw Error(response.content[0].text);
+    return JSON.parse(response.content[0].text);
+  };
+  rpc.receive(JSON.stringify(init('2025-11-25')));
+  rpc.receive(JSON.stringify(ready));
+  const p = call('createProject', { name: '测试图片' });
+  const other = call('createProject', { name: '其他项目' });
+  const dept = call('createDepartment', { projectId: p.id, name: '制作' });
+  const who = { projectId: p.id, actorId: p.leadId };
+  const set = (args) => call('setProjectCover', { ...who, ...args });
+  const snapshot = () => call('snapshot', { projectId: p.id, view: 'all' });
+  const original = fs.readFileSync(path.resolve(__dirname, '../icon.png'));
+  const imageBase64 = original.toString('base64');
+  fs.writeFileSync(imagePath, original);
+  const first = set({ imagePath });
+  assert.equal(first.changed, true);
+  assert.equal(first.cover.mimeType, 'image/png');
+  assert.equal(first.cover.bytes, original.length);
+  fs.unlinkSync(imagePath);
+  const before = snapshot();
+  assert.deepEqual(before.project.cover, first.cover);
+  assert.deepEqual(call('list', {}).find((row) => row.id === p.id).cover, first.cover);
+  assert.equal(call('list', {}).find((row) => row.id === other.id).cover, undefined);
+  assert.ok(!JSON.stringify([first, before, call('list', {})]).includes('本机 封面'));
+  assert.ok(!JSON.stringify([first, before, call('list', {})]).includes(imageBase64.slice(0, 50)));
+  assert.deepEqual(Buffer.from(read.coverImage(p.id, first.cover.revision).image), original);
+  assert.equal(read.coverImage(other.id, first.cover.revision), undefined);
+  assert.throws(() => read.call('setProjectCover', { ...who, clear: true }), /仅支持查看/);
+  assert.equal(set({ imageBase64: 'data:image/png;base64,' + imageBase64 }).changed, false);
+  assert.throws(() => call('setProjectCover', { projectId: p.id, clear: true }), /actorId/);
+  for (const actorId of [other.leadId, dept.leadId])
+    assert.throws(() => set({ actorId, imagePath }), /负责人/);
+  assert.throws(() => set({}), /三选一|选一种/);
+  assert.throws(() => set({ clear: true, imagePath }), /选一种/);
+  assert.throws(() => set({ imageBase64, imagePath }), /选一种/);
+  assert.throws(() => set({ imagePath }), /无法读取/);
+  for (const file of ['https://example.invalid/file.png', '//server/share/path.png', './file.png'])
+    assert.throws(() => set({ imagePath: file }), /绝对路径/);
+  assert.throws(() => set({ imageBase64: 'not base64!' }), /编码/);
+  assert.throws(() => set({ imageBase64: 'data:image/jpeg;base64,' + imageBase64 }), /格式/);
+  assert.throws(() => set({ imageBase64: Buffer.from('<svg/>').toString('base64') }), /图片/);
+  assert.throws(() => set({ imageBase64: original.subarray(0, 64).toString('base64') }), /图片/);
+  const large = Buffer.from(original);
+  large.writeUInt32BE(8193, 16);
+  large.writeUInt32BE(require('node:zlib').crc32(large.subarray(12, 29)), 29);
+  assert.throws(() => set({ imageBase64: large.toString('base64') }), /尺寸/);
+  fs.writeFileSync(imagePath, original);
+  fs.truncateSync(imagePath, 8 * 1024 * 1024 + 1);
+  assert.throws(() => set({ imagePath }), /8 MiB/);
+  assert.deepEqual(snapshot().events, before.events);
+  assert.deepEqual(snapshot().project.cover, first.cover);
+  const second = set({ imageBase64: fs.readFileSync(path.resolve(__dirname, '../docs/team.png'), 'base64') });
+  assert.notEqual(second.cover.revision, first.cover.revision);
+  assert.equal(read.coverImage(p.id, first.cover.revision), undefined);
+  assert.equal(db.db.prepare('SELECT count(*) AS n FROM projectCovers').get().n, 1);
+  call('updateProject', { ...who, archived: true });
+  assert.throws(() => set({ clear: true }), /已归档/);
+  call('updateProject', { ...who, archived: false });
+  assert.equal(set({ clear: true }).cover, null);
+  assert.equal(set({ clear: true }).changed, false);
+  assert.equal(snapshot().project.cover, undefined);
+  assert.equal(read.coverImage(p.id, second.cover.revision), undefined);
+});
+
+test('旧库先由桌面只读打开，MCP 增加封面表后当前窗口可读', (t) => {
+  const { Store } = require('../core/store.cjs');
+  const { file, cleanup } = fixture(t);
+  const seed = new Store(file);
+  const p = seed.call('createProject', { name: '无封面表' });
+  seed.db.exec('DROP TABLE projectCovers');
+  seed.close();
+  const reader = new Store(file, { readOnly: true });
+  cleanup.push(() => reader.close());
+  assert.equal(reader.call('list')[0].cover, undefined);
+  assert.equal(reader.call('snapshot', { projectId: p.id }).project.cover, undefined);
+  const writer = new Store(file);
+  cleanup.push(() => writer.close());
+  const { cover } = writer.call('setProjectCover', {
+    projectId: p.id, actorId: p.leadId, imagePath: path.resolve(__dirname, '../icon.png'),
+  });
+  assert.deepEqual(reader.call('list')[0].cover, cover);
+  assert.deepEqual(reader.call('snapshot', { projectId: p.id }).project.cover, cover);
 });
 
 test('成品版 guide 读取安装根目录的最新指南，缺失时只影响指南查询', (t) => {
@@ -420,6 +634,8 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     const pack = await call('createPack', {
       projectId,
       title: '剑士全套动作',
+      writeScope: '剑士动作目录',
+      readOnlyScope: '角色原画',
       assigneeId: worker.id,
       criteria: '四套动作',
       actorId: dept.leadId,
@@ -490,13 +706,17 @@ test('MCP 与 CLI 共用隔离库，从注册、分工、返工到验收及合�
     const render = await call('createPack', {
       projectId,
       title: '整套渲染',
+      actorId: dept.leadId,
+      writeScope: '渲染输出',
+      readOnlyScope: '原画',
       workload: 'heavy',
       assigneeId: worker.id,
     });
     await call('startPack', { packId: render.id, actorId: worker.id });
     const encode = cli([
       'createPack',
-      JSON.stringify({ projectId: p2.id, title: '视频转码', workload: 'heavy', assigneeId: encoder.id }),
+      JSON.stringify({ projectId: p2.id, title: '视频转码', workload: 'heavy', assigneeId: encoder.id,
+        actorId: dep2.leadId, writeScope: '转码输出', readOnlyScope: '原片' }),
     ]);
     assert.equal(encode.status, 0, encode.stderr);
     const encodeArgs = { packId: JSON.parse(encode.stdout).id, actorId: encoder.id };

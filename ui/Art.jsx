@@ -78,6 +78,23 @@ export const Portrait = memo(function Portrait({ index: n = 0, size = 36 }) {
   );
 });
 
+export function ProjectCover({ project, demo = false }) {
+  const [failed, setFailed] = React.useState('');
+  const src = project.cover && 'agentoffice-cover://local/' + project.id + '/' + project.cover.revision;
+  if (!src || failed === src) return <Panorama variant={demo ? 0 : project.name.length % 3} />;
+  return (
+    <img
+      key={src}
+      className="panorama project-cover"
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(src)}
+    />
+  );
+}
+
 // Pixel panorama for the project inspector, drawn once per palette without a network request.
 export const Panorama = memo(function Panorama({ variant = 0 }) {
   const ref = useRef(null);

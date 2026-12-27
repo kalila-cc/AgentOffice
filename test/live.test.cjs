@@ -121,7 +121,10 @@ test('等待任务启动时发布新版，先完成旧请求再切换，不重�
     const p = run('createProject', { name: '批次验证' });
     const dep = run('createDepartment', { projectId: p.id, name: '渲染部' });
     const worker = run('createMember', { departmentId: dep.id, name: '测试', role: '渲染师' });
-    const job = run('createPack', { projectId: p.id, assigneeId: worker.id, title: '渲染', workload: 'heavy' });
+    const job = run('createPack', {
+      projectId: p.id, actorId: dep.leadId, assigneeId: worker.id, title: '渲染', workload: 'heavy',
+      writeScope: '渲染输出目录', readOnlyScope: '原画',
+    });
     const pending = send(call('startPack', { packId: job.id, actorId: worker.id }, 30));
     assert.ok(pending instanceof Promise);
     change('core/capacity.cjs', 'exports.capacity=()=>({maxHeavy:0,reason:"新版限制"});');

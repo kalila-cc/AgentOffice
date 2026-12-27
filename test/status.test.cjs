@@ -36,6 +36,94 @@ function team(t) {
   return { db, write, p, projectId, a, b, m, n, x, join, assign, status, diff, start, submit };
 }
 
+test('首次派工须明确两项范围，旧客户端可用分行标签，旧任务不被改写', (t) => {
+  const { db, projectId, a, m, n, assign, status } = team(t);
+  const base = { projectId, actorId: a.leadId, assigneeId: m.id, title: '桥梁光照' };
+  const scope = { writeScope: '桥梁源码和既有测试', readOnlyScope: '正式页与预览' };
+  const create = (args) => invoke(db, 'createPack', { ...base, ...args });
+  assert.throws(() => create({}), /writeScope.*readOnlyScope/);
+  assert.throws(() => create({ writeScope: '源码' }), /readOnlyScope/);
+  assert.throws(() => create({ ...scope, readOnlyScope: '  ' }), /readOnlyScope/);
+  assert.throws(() => create({ ...scope, readOnlyScope: scope.writeScope }), /不能相同/);
+  assert.throws(() => create({ ...scope, description: '可修改范围：无' }), /矛盾/);
+  assert.throws(() => create({ ...scope, actorId: m.id }), /负责人/);
+  assert.equal(status(m.id).ready.total, 0);
+  const w = create({ description: '修正明暗跳变。\r\n可修改范围：桥梁源码和既有测试\r\n只读范围: 正式页与预览' });
+  assert.equal(w.description, '修正明暗跳变。');
+  const [job] = status(m.id).dispatch;
+  assert.equal(job.writeScope, scope.writeScope);
+  assert.equal(job.readOnlyScope, scope.readOnlyScope);
+  assert.equal(job.updatedAt, w.updatedAt);
+  assert.equal(status(m.id).supervisorId, a.leadId);
+  const old = assign(n, '旧任务');
+  assert.equal(status(n.id).dispatch[0].needsScopeCheck, true);
+  assert.match(invoke(db, 'startPack', { packId: old.id, actorId: n.id }).scopeHint, /核对原授权/);
+});
+
+test('执行前范围不清只投递直属主管一次，已读不解锁，旧客户端可在原任务答复', (t) => {
+  const { db, projectId, p, a, b, m, n, status } = team(t);
+  const w = invoke(db, 'createPack', { projectId, actorId: a.leadId, assigneeId: m.id,
+    title: '桥梁光照', description: '修正闪烁', writeScope: '桥梁源码', readOnlyScope: '预览' });
+  const job = { packId: w.id, actorId: m.id };
+  const ask = (args) => invoke(db, 'blockPack', { ...job, reason: '范围待确认 · 能否修改对应测试？', ...args });
+  assert.throws(() => ask({ actorId: n.id }), /仅执行人/);
+  const paused = ask();
+  assert.equal(paused.toId, a.leadId);
+  assert.equal(paused.status, 'blocked');
+  assert.equal(ask().scopeRequestId, paused.scopeRequestId);
+  assert.equal(status(a.leadId).reports.total, 1);
+  assert.match(invoke(db, 'inbox', { memberId: a.leadId }).items[0].text, /能否修改对应测试/);
+  for (const who of [p.leadId, b.leadId, undefined]) assert.equal(status(who).reports.total, 0);
+  assert.equal(status(a.leadId).blocked.items[0].scopeRequestId, paused.scopeRequestId);
+  assert.equal(status(m.id).capacity.active, 0);
+  assert.equal(status(m.id).dispatch.length, 0);
+  invoke(db, 'readReports', { projectId, actorId: a.leadId, ids: [paused.scopeRequestId] });
+  const edit = (args) => invoke(db, 'updatePack', { packId: w.id, actorId: a.leadId, ...args });
+  const reply = { description: '可修改范围：源码与测试\n只读范围：预览' };
+  for (const actorId of [m.id, b.leadId]) assert.throws(() => edit({ ...reply, actorId }), /负责人/);
+  assert.throws(() => edit({ assigneeId: n.id }), /执行人/);
+  assert.throws(() => edit({ writeScope: '源码' }), /readOnlyScope/);
+  assert.throws(() => edit({ ...reply, expectedUpdatedAt: w.updatedAt }), /已变更/);
+  assert.equal(edit({ title: '桥梁光照修复' }).status, 'blocked');
+  assert.throws(() => invoke(db, 'startPack', job), /等待主管/);
+  const resolved = edit(reply);
+  assert.equal(resolved.description, w.description);
+  assert.equal(resolved.status, 'todo');
+  assert.equal(status(m.id).dispatch[0].writeScope, '源码与测试');
+  const start = invoke(db, 'startPack', { ...job, expectedUpdatedAt: resolved.updatedAt });
+  assert.equal(start.supervisorId, a.leadId);
+  assert.equal(start.readOnlyScope, '预览');
+});
+
+test('返工中澄清范围释放名额，答复保留原阶段、进度、版本和返工意见', (t) => {
+  const { db, projectId, a, m, status, start, submit } = team(t);
+  const w = invoke(db, 'createPack', { projectId, actorId: a.leadId, assigneeId: m.id, title: '输出效果图',
+    writeScope: '输出目录', readOnlyScope: '参考图', phases: ['build'] });
+  start(w);
+  submit(w);
+  const lead = { packId: w.id, actorId: a.leadId };
+  const job = { packId: w.id, actorId: m.id };
+  invoke(db, 'reviewPack', { ...lead, accept: false, feedback: '修正亮度' });
+  start(w);
+  const progress = invoke(db, 'progressPack', { ...job, progress: 37, note: '已复现' });
+  assert.equal(status(m.id).capacity.heavy.active, 1);
+  const paused = invoke(db, 'blockPack', { ...job, needsClarification: true,
+    expectedUpdatedAt: progress.updatedAt, reason: '能否更新对照图？' });
+  assert.equal(paused.reworkFeedback, '修正亮度');
+  assert.equal(status(m.id).capacity.heavy.active, 0);
+  assert.equal(status(m.id).capacity.active, 0);
+  const resolved = invoke(db, 'updatePack', { ...lead, expectedUpdatedAt: paused.updatedAt,
+    writeScope: '仅输出目录', readOnlyScope: '参考图和对照图' });
+  assert.equal(status(a.leadId).reports.total, 0);
+  assert.equal(resolved.status, 'rework');
+  assert.equal(resolved.feedback, '修正亮度');
+  assert.equal(resolved.progress, 37);
+  assert.equal(resolved.revision, 1);
+  assert.equal(resolved.phase, 'build');
+  assert.equal(status(m.id).capacity.active, 0);
+  assert.equal(invoke(db, 'startPack', job).feedback, '修正亮度');
+});
+
 test('推理强度核对按研发部门和角色限定，支持分页，保留明确的档位选择', (t) => {
   const { db, projectId, p, a, b, m, n, x, status } = team(t);
   const setDiscipline = (d, discipline) =>
@@ -330,6 +418,33 @@ test('进度摘要提醒过长备注，原文、阶段交接和验收登记保�
   assert.equal(review.activity.note, '已启动。已登录。正在检查。');
 });
 
+test('下一步只随本次进度记录，省略时兼容旧客户端，也不触发阶段切换', (t) => {
+  const { db, projectId, a, m, assign } = team(t);
+  const w = assign(m, '核对预览', { actorId: a.leadId, phases: ['analysis', 'build'] });
+  const args = { packId: w.id, actorId: m.id };
+  const events = () => invoke(db, 'snapshot', { projectId, packId: w.id, view: 'events' }).items;
+  invoke(db, 'startPack', args);
+  const note = '四张展示图和三份正式预览均与验收记录相符。';
+  const old = invoke(db, 'progressPack', { ...args, progress: 22, note });
+  assert.match(old.nextActionHint, /无需重发.*nextAction/);
+  assert.ok(events()[0].text.endsWith(note));
+  const count = events().length;
+  const current = invoke(db, 'progressPack', {
+    ...args, progress: 22, note, nextAction: '核对临时文件清单',
+  });
+  assert.equal(current.status, 'working');
+  assert.equal(current.phase, 'analysis');
+  assert.equal(current.nextActionHint, undefined);
+  assert.equal(events().length, count + 1);
+  assert.ok(events()[0].text.endsWith(note + '\n下一步 · 核对临时文件清单'));
+  const paused = invoke(db, 'progressPack', {
+    ...args, progress: 55, nextAction: '生成 Windows 安装包', nextPhase: 'build', expectedUpdatedAt: current.updatedAt,
+  });
+  assert.equal(paused.requiresStart, true);
+  assert.equal(paused.status, 'todo');
+  assert.ok(events()[0].text.endsWith('等待启动构建\n下一步 · 生成 Windows 安装包'));
+});
+
 test('只在阶段交接时提醒临时调度用语，原文保留且无需重发', (t) => {
   const { db, projectId, a, m, assign } = team(t);
   const w = assign(m, '生成安装包', { actorId: a.leadId, phases: ['development', 'build', 'verify'] });
@@ -458,6 +573,63 @@ test('分阶段任务不绕过依赖；主动暂停、受阻恢复都保留阶�
   assert.equal(start(w).phase, 'development');
 });
 
+test('美术建议独立于研发，按需建组并用 high 派工，尊重显式选择', (t) => {
+  const { db, write } = team(t);
+  const { id: projectId, leadId: actorId } = invoke(db, 'createProject', {
+    name: '场景素材', hasDevelopment: false, hasArt: true,
+  });
+  const status = (memberId = actorId) => invoke(db, 'status', { projectId, memberId, limit: 1 });
+  const first = status();
+  assert.equal(first.engineering, undefined);
+  assert.equal(first.art.state, 'missing');
+  assert.equal(first.art.recommended, true);
+  assert.equal(first.art.effort, 'high');
+  assert.throws(() => invoke(db, 'updateProject', { projectId, hasArt: false }), /actorId/);
+  const d = invoke(db, 'createDepartment', { projectId, actorId, name: '视觉体验', discipline: 'art', sessionId: 'art-lead' });
+  assert.equal(status().art.state, 'noWorkers');
+  assert.match(invoke(db, 'changes', { projectId, memberId: actorId, cursor: first.cursor }).refresh, /status/);
+  const art = { actorId: d.leadId, departmentId: d.id, role: '场景设计师' };
+  const m = invoke(db, 'createMember', { ...art, name: '小青', sessionId: 'art-1' });
+  assert.equal(m.effort, 'high');
+  assert.equal(status().art.state, 'staffed');
+  assert.equal(status(d.leadId).art, undefined);
+  assert.equal(status(m.id).art, undefined);
+  assert.equal(status(d.leadId).delegation.checkEffort, undefined);
+  const teamView = invoke(db, 'snapshot', { projectId, view: 'team' });
+  assert.match(teamView.staffingHint, /建议设独立美术组/);
+  assert.equal(teamView.members.items.find((m) => m.id === d.leadId).effort, 'high');
+  assert.equal(invoke(db, 'updateMember', { actorId, memberId: m.id, effort: 'high' }).effortHint, undefined);
+  const other = invoke(db, 'createMember', { ...art, name: '远山', effort: 'xhigh' });
+  assert.equal(other.effort, 'xhigh');
+  assert.equal(status().art.state, 'unbound');
+  const task = write('createPack', { projectId, assigneeId: m.id, title: '完整山景' });
+  assert.equal(task.reviewerId, d.leadId);
+  assert.equal(status().dispatch[0].thinking, 'high');
+  invoke(db, 'updateProject', { projectId, actorId, hasDevelopment: true });
+  assert.equal(status().engineering.quality.state, 'missing');
+  assert.equal(status().art.workers, 2);
+  invoke(db, 'updateProject', { projectId, actorId, hasArt: false });
+  assert.equal(status().art, undefined);
+  assert.equal(status().engineering.architecture.state, 'missing');
+});
+
+test('旧版美术组先核对再补标，不创建重复部门或改写已有成员', (t) => {
+  const { db, projectId, p, a, m, status, join } = team(t);
+  const tag = (discipline) => invoke(db, 'updateDepartment', { actorId: p.leadId, departmentId: a.id, discipline });
+  tag('other');
+  const before = status().art;
+  assert.equal(before.state, 'confirm');
+  assert.equal(before.departmentId, a.id);
+  assert.equal(before.source, 'inferred');
+  tag('art');
+  assert.equal(status().art.state, 'unbound');
+  assert.equal(status(m.id).members.items[0].effort, m.effort);
+  assert.equal(join(a.id, '新美术').effort, 'high');
+  assert.equal(db.call('snapshot', { projectId }).departments.length, 2);
+  const clean = invoke(db, 'createProject', { name: '服务端', hasDevelopment: true });
+  assert.equal(invoke(db, 'status', { projectId: clean.id }).art, undefined);
+});
+
 test('研发建组提示区分待确认、缺岗和会话缺口，跨页统计且只在项目范围返回', (t) => {
   const { db, p, projectId, a, m, status, diff, join } = team(t);
   const actorId = p.leadId;
@@ -509,8 +681,68 @@ test('研发项目可在建组前识别，非研发项目不因测试部门名�
   assert.equal(invoke(db, 'status', { projectId }).engineering, undefined);
 });
 
+test('研发只按确认的部门职能分配质量验收，优先已绑定且待办少的一线成员', (t) => {
+  const { db, p, projectId, a, b, m, x, assign, join, write } = team(t);
+  const declare = (departmentId, discipline) =>
+    invoke(db, 'updateDepartment', { actorId: p.leadId, departmentId, discipline });
+  const task = (extra) => assign(x, '客户端修复', { actorId: b.leadId, ...extra });
+  const qa = write('createDepartment', { projectId, name: '质量组' });
+  declare(b.id, 'development');
+  const existing = task();
+  assert.equal(existing.reviewerId, b.leadId);
+  declare(qa.id, 'quality');
+  assert.throws(() => task(), /补岗/);
+  write('createMember', { departmentId: qa.id, name: '待绑定', role: '验收员' });
+  const first = join(qa.id, '甲验');
+  const second = join(qa.id, '乙验');
+  assert.equal(task().reviewerId, first.id);
+  assert.equal(task().reviewerId, second.id);
+  assert.equal(task({ reviewerId: second.id }).reviewerId, second.id);
+  for (const reviewerId of [b.leadId, qa.leadId, p.leadId, m.id])
+    assert.throws(() => task({ reviewerId }), /质量组一线/);
+  assert.throws(() => task({ reviewerId: x.id }), /验收自己/);
+  assert.equal(assign(m, '美术专项').reviewerId, a.leadId);
+  assert.equal(write('getPack', { packId: existing.id }).reviewerId, b.leadId);
+  declare(b.id, 'auto');
+  assert.equal(task().reviewerId, b.leadId);
+  declare(b.id, 'development');
+  write('updateProject', { projectId, actorId: p.leadId, hasDevelopment: false });
+  assert.equal(task().reviewerId, b.leadId);
+});
+
+test('质量主管只能为本组负责的可编辑研发原任务选择一名本组验收人，不能改内容或接管工作', (t) => {
+  const { db, p, projectId, b, x, m, assign, join, write } = team(t);
+  const qa = write('createDepartment', { projectId, name: '质量组', discipline: 'quality' });
+  const other = write('createDepartment', { projectId, name: '专项质量组', discipline: 'quality' });
+  const first = join(qa.id, '甲验');
+  const second = join(qa.id, '乙验');
+  const third = join(other.id, '丙验');
+  write('updateDepartment', { actorId: p.leadId, departmentId: b.id, discipline: 'development' });
+  const w = assign(x, '恢复存档', { reviewerId: first.id });
+  const change = (extra) => invoke(db, 'updatePack', {
+    packId: w.id, actorId: qa.leadId, reviewerId: second.id, ...extra,
+  });
+  for (const extra of [{ title: '新标题' }, { assigneeId: m.id }, { actorId: first.id }, { reviewerId: third.id },
+    { actorId: other.leadId, reviewerId: third.id }, { reviewerId: m.id }])
+    assert.throws(() => change(extra), /仅负责人/);
+  assert.throws(() => change({ reviewerId: qa.leadId }), /质量组一线/);
+  const updated = change();
+  assert.equal(updated.reviewerId, second.id);
+  assert.equal(updated.assigneeId, x.id);
+  assert.equal(change().updatedAt, updated.updatedAt);
+  write('startPack', { packId: w.id });
+  assert.throws(() => change(), /不可编辑/);
+  write('submitPack', { packId: w.id, output: '构建 1' });
+  assert.throws(() => change(), /不可编辑/);
+  write('reviewPack', { packId: w.id, actorId: second.id, expectedRevision: 1, accept: false, feedback: '旧档读取失败' });
+  assert.throws(() => change({ reviewerId: first.id }), /仅负责人/);
+  assert.equal(write('getPack', { packId: w.id }).reviewerId, second.id);
+});
+
 test('质量组跨部门验收同一研发任务，退回原工程师复验后向质量主管汇报', (t) => {
   const { db, p, projectId, b, x, status } = team(t);
+  invoke(db, 'updateProject', { projectId, actorId: p.leadId, hasDevelopment: true });
+  invoke(db, 'updateDepartment', { departmentId: b.id, actorId: p.leadId, discipline: 'development' });
   const qa = invoke(db, 'createDepartment', {
     projectId, actorId: p.leadId, name: '质量组', discipline: 'quality', sessionId: 'qa-lead',
   });
@@ -518,23 +750,55 @@ test('质量组跨部门验收同一研发任务，退回原工程师复验后�
     departmentId: qa.id, actorId: qa.leadId, name: '甲验', role: '功能验收', sessionId: 'qa-worker',
   });
   const w = invoke(db, 'createPack', {
-    projectId, actorId: b.leadId, assigneeId: x.id, reviewerId: reviewer.id, title: '导出与恢复',
+    projectId, actorId: b.leadId, assigneeId: x.id, title: '导出与恢复',
+    writeScope: '导出和恢复模块', readOnlyScope: '原始样本',
   });
+  assert.equal(w.reviewerId, reviewer.id);
   const work = { packId: w.id, actorId: x.id };
   const review = { packId: w.id, actorId: reviewer.id, expectedRevision: 1, accept: true };
+  const begin = (expectedRevision) => invoke(db, 'updateMember', {
+    actorId: reviewer.id, memberId: reviewer.id, activity: 'review', packId: w.id, expectedRevision,
+  });
   invoke(db, 'startPack', work);
-  invoke(db, 'submitPack', { ...work, output: 'v1，正常数据导出自检通过' });
+  const first = invoke(db, 'submitPack', { ...work, output: 'v1，正常数据导出自检通过' });
+  assert.match(first.reviewHint, /无需另建验收单/);
+  assert.equal(status(p.leadId).review.items[0].isReviewer, false);
+  assert.equal(status(qa.leadId).review.items[0].isReviewer, false);
+  assert.equal(status(qa.leadId).review.onStart, undefined);
+  assert.equal(status(p.leadId).review.onStart, undefined);
+  assert.equal(status(reviewer.id).review.items[0].isReviewer, true);
+  assert.match(status(reviewer.id).review.onStart, /expectedRevision/);
+  assert.match(status(p.leadId).delegation.review, /抽看整体.*质量组补验/);
   assert.equal(status(reviewer.id).review.items[0].forScope, true);
   assert.equal(status(b.leadId).review.items[0].forScope, false);
+  assert.throws(() => invoke(db, 'reviewPack', { packId: w.id, actorId: reviewer.id, accept: true }), /expectedRevision/);
+  const registration = begin(1);
+  assert.equal(begin(1).activity.id, registration.activity.id);
+  assert.match(registration.reviewHint, /复用同版.*按风险/);
+  assert.throws(() => invoke(db, 'updateMember', {
+    actorId: reviewer.id, memberId: reviewer.id, activity: 'progress', activityId: registration.activity.id,
+    note: '逐文件明细'.repeat(60),
+  }), /240.*摘要.*reviewPack.feedback/);
   assert.throws(() => invoke(db, 'reviewPack', { ...review, actorId: b.leadId }), /指定验收人/);
   const redo = invoke(db, 'reviewPack', { ...review, accept: false, feedback: '空数据导出后无法恢复，请验证空表。' });
   assert.equal(redo.handoff.memberId, x.id);
   assert.equal(redo.handoff.sessionId, x.sessionId);
   assert.equal(redo.handoff.packId, w.id);
+  assert.match(redo.handoff.next, /缺陷和受影响路径/);
   invoke(db, 'startPack', work);
   invoke(db, 'submitPack', { ...work, output: 'v2，空表恢复已复测' });
   assert.throws(() => invoke(db, 'reviewPack', review), /版本已变化/);
-  assert.equal(invoke(db, 'reviewPack', { ...review, expectedRevision: 2 }).status, 'done');
+  begin(2);
+  const accepted = invoke(db, 'reviewPack', { ...review, expectedRevision: 2, feedback: 'v2，复验空表和恢复通过' });
+  assert.equal(accepted.status, 'done');
+  assert.match(accepted.reviewHint, /抽看整体.*针对性补验/);
+  assert.equal(status(p.leadId).progress.accepted, 1);
+  assert.equal(status(qa.leadId).review.total, 0);
+  assert.equal(status(reviewer.id).activities.total, 0);
+  assert.throws(() => invoke(db, 'reviewPack', { ...review, expectedRevision: 2 }), /无需重复签收.*report/);
+  const records = invoke(db, 'snapshot', { projectId, packId: w.id, view: 'events' }).items;
+  assert.equal(records.filter((e) => e.text.includes('开始验收')).length, 2);
+  assert.equal(records.filter((e) => e.text.includes('通过验收')).length, 1);
   const report = invoke(db, 'report', { actorId: reviewer.id, fromId: reviewer.id, text: 'v2 导出和恢复复验通过' });
   assert.equal(report.toId, qa.leadId);
   assert.equal(invoke(db, 'snapshot', { projectId, view: 'packs' }).total, 1);
@@ -553,6 +817,7 @@ test('架构组交付里程碑审查报告，验收报告不自动关闭研发�
   submit(product);
   const audit = invoke(db, 'createPack', {
     projectId, actorId: arch.leadId, assigneeId: auditor.id, title: '集成版本的模块依赖与存储审查',
+    writeScope: '无', readOnlyScope: '集成版本与模块源码',
   });
   const work = { packId: audit.id, actorId: auditor.id };
   invoke(db, 'startPack', work);

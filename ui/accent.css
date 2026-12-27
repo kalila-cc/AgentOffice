@@ -129,9 +129,6 @@
   }
 }
 @media (max-width: 1150px) {
-  .titlebar .project-name {
-    max-width: 18vw;
-  }
   .titlebar .findbtn {
     width: 130px;
     margin-right: 3px;

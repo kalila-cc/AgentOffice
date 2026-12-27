@@ -1,5 +1,6 @@
-import { Panorama } from './Art';
+import { ProjectCover } from './Art';
 import { WorkSheen } from './WorkSheen';
+import { WaitMap, WaitLine, WaitShortcut } from './WaitMap';
 import { GlassOptics, RoleGlass } from './RoleGlass';
 import { SessionSignal, SessionDetail, SessionEffort, SessionSummary } from './Sessions';
 import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
@@ -13,6 +14,7 @@ import {
   CaretDown,
   CaretRight,
   TreeStructure,
+  FlowArrow,
   Rows,
   ArrowUpRight,
   Moon,
@@ -159,7 +161,7 @@ function LatestReport({ report, author }) {
     </div>
   );
 }
-function Overview() {
+function Overview({ openWait }) {
   const { data, byId, nav, viewTask, memberStatus } = useDesk(),
     { project, packs, members, reports } = data;
   const running = packs
@@ -180,7 +182,7 @@ function Overview() {
     <>
       <div className="detailpart">
         <div className="scenery">
-          <Panorama variant={data.demo ? 0 : project.name.length % 3} />
+          <ProjectCover project={project} demo={data.demo} />
         </div>
         <div className="flex items-center justify-between gap-3 mt-4">
           <h2 className="truncate" title={project.name}>
@@ -194,6 +196,7 @@ function Overview() {
           {project.description}
         </p>
         <Acceptance packs={packs} />
+        <WaitShortcut openWait={openWait} />
       </div>
       {!!running.length && (
         <div className="detailpart">
@@ -261,7 +264,7 @@ function Overview() {
     </>
   );
 }
-function Profile({ m }) {
+function Profile({ m, openWait }) {
   const { data, byId, select, memberStatus } = useDesk();
   const status = memberStatus(m);
   const d = data.departments.find((x) => x.id === m.departmentId);
@@ -288,6 +291,7 @@ function Profile({ m }) {
         <p className="leading-relaxed text-[13px] text-muted">
           {m.description || d?.description || '尚未填写职责'}
         </p>
+        <WaitShortcut openWait={openWait} member={m} />
         {!data.demo && <SessionDetail member={m} />}
       </div>
       {m.activity && (
@@ -365,13 +369,15 @@ function Profile({ m }) {
   );
 }
 function MemberLine({ m, onSelect, top = false }) {
-  const { data, member, byId, memberStatus } = useDesk();
+  const { data, member, byId, memberStatus, waiting } = useDesk();
   const tasks = tasksFor(data, byId, m);
   const { accepted, total, pct } = summarize(tasks);
   const manager = m.kind !== 'worker';
-  const pack = !manager && !m.activity && tasks[0]?.status !== 'done' ? tasks[0] : null;
-  const activityTitle = m.activity?.title || m.activity?.note;
   const s = memberStatus(m);
+  const latest = waiting.entries.get(m.id)?.row;
+  const own = latest?.p?.assigneeId === m.id ? latest.p : null;
+  const pack = !manager && !m.activity ? own || (tasks[0]?.status !== 'done' ? tasks[0] : null) : null;
+  const activityTitle = m.activity?.title || m.activity?.note;
   return (
     <button
       title={[m.name, m.role, activityTitle || pack?.title].filter(Boolean).join(' · ')}
@@ -424,6 +430,7 @@ function MemberLine({ m, onSelect, top = false }) {
           {(pack.status !== 'todo' || pack.progress > 0) && <Progress value={pack.progress} />}
         </div>
       )}
+      {pack && latest && !latest.context && <WaitLine task={pack} />}
     </button>
   );
 }
@@ -600,11 +607,14 @@ function MapView({ deps, onSelect, lead, views, viewKey }) {
 export default function Org({ views }) {
   const { data, byId, member, select, focusDept, nav, memberStatus } = useDesk();
   const viewKey = data.project.id + ':' + focusDept;
-  const [list, setList] = useState(false),
+  const [mode, setMode] = useState(() => views.get(data.project.id)?.mode || 'tree'),
+    [waitKey, setWaitKey] = useState(''),
     [panel, showPanel] = useState(() => views.get(viewKey)?.panel ?? window.innerWidth >= 1150);
+  const list = mode === 'list';
   useLayoutEffect(() => {
     views.set(viewKey, { ...views.get(viewKey), panel });
-  }, [views, viewKey, panel]);
+    views.set(data.project.id, { mode });
+  }, [views, viewKey, data.project.id, panel, mode]);
   useEffect(() => {
     if (member) showPanel(true);
   }, [member?.id]);
@@ -615,41 +625,50 @@ export default function Org({ views }) {
     showPanel(true);
   };
   const rows = data.members.filter((m) => !focusDept || m.departmentId === focusDept);
+  function openWait(key) {
+    setWaitKey(key);
+    setMode('waits');
+  }
+  const toolbar = (
+    <div className="map-tools">
+      <div className="floating mode-switch">
+        {[
+          [TreeStructure, '架构图', 'tree'],
+          [Rows, '成员列表', 'list'],
+          [FlowArrow, '阻塞关系', 'waits'],
+        ].map(([I, name, key]) => (
+          <button key={key} aria-pressed={mode === key} onClick={() => key === 'waits' ? openWait('') : setMode(key)}>
+            <I size={15} />
+            {name}
+          </button>
+        ))}
+      </div>
+      <Select
+        className="select dept-choice"
+        aria-label="查看部门"
+        value={focusDept}
+        onChange={(e) => nav('org', e.target.value)}
+      >
+        <option value="">全部部门</option>
+        {data.departments.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.name}
+          </option>
+        ))}
+      </Select>
+      {!panel && mode !== 'waits' && (
+        <button className="btn ml-auto" onClick={() => showPanel(true)}>
+          <Sidebar size={15} />
+          项目概览
+        </button>
+      )}
+    </div>
+  );
+  if (mode === 'waits') return <WaitMap toolbar={toolbar} initialKey={waitKey} />;
   return (
     <div className="org-layout">
       <div className={'map-area ' + (list ? 'as-list' : '')}>
-        <div className="map-tools">
-          <div className="floating mode-switch">
-            {[
-              [TreeStructure, '架构图'],
-              [Rows, '成员列表'],
-            ].map(([I, name], i) => (
-              <button key={name} aria-pressed={list === !!i} onClick={() => setList(!!i)}>
-                <I size={15} />
-                {name}
-              </button>
-            ))}
-          </div>
-          <Select
-            className="select dept-choice"
-            aria-label="查看部门"
-            value={focusDept}
-            onChange={(e) => nav('org', e.target.value)}
-          >
-            <option value="">全部部门</option>
-            {data.departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </Select>
-          {!panel && (
-            <button className="btn ml-auto" onClick={() => showPanel(true)}>
-              <Sidebar size={15} />
-              项目概览
-            </button>
-          )}
-        </div>
+        {toolbar}
         {list ? (
           <div className="scroll-list">
             <div className={'row-table' + (data.demo ? '' : ' with-sessions')}>
@@ -719,7 +738,7 @@ export default function Org({ views }) {
             />
           </div>
           <div key={member?.id || 'project'} className="detailscroll appear">
-            {member ? <Profile m={member} /> : <Overview />}
+            {member ? <Profile m={member} openWait={openWait} /> : <Overview openWait={openWait} />}
           </div>
         </aside>
       )}

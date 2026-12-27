@@ -3,12 +3,10 @@ import { createRoot } from 'react-dom/client';
 import { motion, AnimatePresence, MotionConfig } from 'framer-motion';
 import {
   MagnifyingGlass,
-  FolderSimple,
   Check,
   Bell,
   ArrowClockwise,
   Warning,
-  CaretUpDown,
 } from '@phosphor-icons/react';
 import '@fontsource-variable/geist';
 import '@fontsource/geist-mono/latin-400.css';
@@ -16,58 +14,52 @@ import './style.css';
 import { Context, Logo, labels, IconButton } from './shared';
 import ThemeSwitch from './ThemeSwitch';
 import AccentPicker from './AccentPicker';
+import ProjectTabs from './ProjectTabs';
+import useProjectTabs, { projectKey } from './useProjectTabs';
 import Finder from './Finder';
 import Org, { ProjectPulse } from './Org';
+import { buildWaits, memberWaits } from './waiting.mjs';
 import { memberWorkStatus, useSessionStates } from './Sessions';
 const Pages = React.lazy(() => import('./Pages'));
 const Modal = React.lazy(() => import('./Modal'));
 const api = window.office.call;
 function App() {
-  const [data, set] = useState(),
-    [page, setPage] = useState('org'),
+  const [views, setViews] = useState({}),
+    [memory] = useState(() => new Map()),
     [taskId, viewTask] = useState(''),
+    [reportTarget, targetReport] = useState(null),
     [toast, setToast] = useState(null),
-    [selected, select] = useState(''),
     [theme, setTheme] = useState(() => (localStorage.getItem('office-theme') === 'light' ? 'light' : 'dark')),
     [finding, find] = useState(false),
     [cfg, setCfg] = useState({}),
-    [error, setError] = useState(''),
-    [selectedDept, focus] = useState(''),
     [orgViews] = useState(() => new Map());
-  const current = useRef(localStorage.getItem('office-project') || ''),
-    tick = useRef(0),
-    timer = useRef();
-  const sessions = useSessionStates(data, page);
+  const timer = useRef();
   const notify = (text, bad = false) => {
     setToast({ text, bad });
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setToast(null), bad ? 7200 : 2600);
   };
-  async function load(id = current.current) {
-    const seq = ++tick.current;
-    try {
-      const d = await api('load', { projectId: id });
-      if (seq !== tick.current) return;
-      if (!d.demo && current.current !== d.project.id) {
-        viewTask('');
-        select('');
-        focus('');
-      }
-      current.current = d.demo ? (d.projects.length ? 'example' : '') : d.project.id;
-      localStorage.setItem('office-project', current.current);
-      set(d);
-      setError('');
-    } catch (e) {
-      setError(e.message);
-      notify(e.message, true);
-    }
-  }
+  const workspace = useProjectTabs(notify, (event) => {
+    viewTask('');
+    find(false);
+    remember({ page: 'reports', selected: '' }, event.projectId);
+    targetReport(event);
+  });
+  const { data, tabs, error, reload, catalog, showCatalog, open: go } = workspace;
+  const { active } = tabs;
+  const ready = data && active === projectKey(data);
+  const { page: savedPage = 'org', selected = '', selectedDept = '' } = views[active] || {};
+  const page = catalog ? 'projects' : savedPage;
+  const sessions = useSessionStates(ready ? data : null, page);
+  const waits = React.useMemo(() => ready ? buildWaits(data) : null, [ready, data]);
+  const memberStatus = React.useCallback((m) => data?.demo ? m.status : memberWorkStatus(m, sessions), [data, sessions]);
+  const waiting = React.useMemo(() => waits && memberWaits(data, waits, (m) => memberStatus(m) === 'waiting'),
+    [data, waits, memberStatus]);
+  const remember = (patch, key = active) =>
+    setViews((old) => ({ ...old, [key]: { ...old[key], ...patch } }));
+  const select = (selected) => remember({ selected });
   useEffect(() => {
-    load();
     api('config').then(setCfg);
-    return window.office.subscribe(() => {
-      load();
-    });
   }, []);
   React.useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -76,14 +68,16 @@ function App() {
   }, [theme]);
   useEffect(() => {
     const onKey = (e) => {
-      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !taskId) {
+      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !taskId && !finding) {
         e.preventDefault();
-        find(true);
+        document.querySelector(':popover-open')?.hidePopover();
+        if (ready) find(true);
+        else document.getElementById('open-project')?.click();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [taskId]);
+  }, [taskId, ready, finding]);
   if (!data)
     return (
       <div className="grid h-dvh place-items-center">
@@ -91,7 +85,7 @@ function App() {
           <div className="max-w-xl">
             <h3>无法加载工作区</h3>
             <p>{error}</p>
-            <button className="btn" onClick={() => load()}>
+            <button className="btn" onClick={reload}>
               重试
             </button>
           </div>
@@ -103,21 +97,19 @@ function App() {
         )}
       </div>
     );
-  const { project, departments, members, packs, demo, reports } = data;
-  const focusDept = page === 'org' && departments.some((d) => d.id === selectedDept) ? selectedDept : '';
+  const { project, departments, members, packs, reports } = data;
+  const focusDept = ready && page === 'org' && departments.some((d) => d.id === selectedDept) ? selectedDept : '';
   const byId = Object.fromEntries(members.map((x) => [x.id, x]));
-  const unread = reports.filter((r) => !r.read && !r.toId).length;
-  const reviews = packs.filter((p) => p.status === 'review').length;
+  const unread = ready ? reports.filter((r) => !r.read && !r.toId).length : 0;
+  const reviews = ready ? packs.filter((p) => p.status === 'review').length : 0;
   const member = byId[selected];
   function nav(p, dept = '') {
-    setPage(p);
     viewTask('');
-    if (p === 'org') focus(dept);
-    select('');
-  }
-  function go(id) {
-    nav('org');
-    load(id);
+    showCatalog(p === 'projects');
+    if (p === 'projects') return;
+    const key = active || projectKey(data);
+    if (!active) go(key);
+    remember({ page: p, selected: '', ...(p === 'org' && { selectedDept: dept }) }, key);
   }
   function close() {
     viewTask('');
@@ -129,17 +121,18 @@ function App() {
   }
   function item(k, badge = 0) {
     const [label, I] = labels[k],
-      active = page === k;
+      currentPage = page === k;
     return (
       <button
         key={k}
         title={label}
-        aria-current={active ? 'page' : undefined}
-        className={'navlink ' + (active ? 'active' : '')}
+        disabled={!active && !['projects', 'bridge'].includes(k)}
+        aria-current={currentPage ? 'page' : undefined}
+        className={'navlink ' + (currentPage ? 'active' : '')}
         onClick={() => nav(k, k === 'org' ? selectedDept : '')}
       >
-        {active && <motion.i layoutId="nav" transition={{ type: 'spring', stiffness: 340, damping: 33 }} />}
-        <I size={22} weight={active ? 'duotone' : 'regular'} />
+        {currentPage && <motion.i layoutId="nav" transition={{ type: 'spring', stiffness: 340, damping: 33 }} />}
+        <I size={22} weight={currentPage ? 'duotone' : 'regular'} />
         <span>{label}</span>
         {badge > 0 && <em>{badge}</em>}
       </button>
@@ -147,21 +140,26 @@ function App() {
   }
   const ctx = {
     data,
+    waits,
     sessions,
-    memberStatus: (m) => demo ? m.status : memberWorkStatus(m, sessions),
+    memberStatus,
+    waiting,
     byId,
     cfg,
     nav,
     go,
+    tabs,
+    memory,
     member,
     select,
     taskId,
     viewTask,
+    reportTarget,
+    targetReport,
     close,
     notify,
     copy,
     focusDept,
-    focus,
     page,
   };
   return (
@@ -173,26 +171,21 @@ function App() {
               <Logo />
               <span>AgentOffice</span>
             </div>
-            <button className="project-name" title="切换项目" onClick={() => nav('projects')}>
-              <FolderSimple size={18} weight="duotone" />
-              <span className="truncate">{project.name}</span>
-              <CaretUpDown size={14} />
-            </button>
-            {demo && <span className="sample">示例项目</span>}
-            {project.archived && <span className="sample">已归档</span>}
-            <div className="ml-auto flex items-center gap-1.5">
-              <button className="findbtn" aria-label="全局搜索" onClick={() => find(true)}>
+            <ProjectTabs workspace={workspace} />
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              <button
+                className="findbtn"
+                aria-label="全局搜索"
+                title="搜索 (Ctrl+K)"
+                onClick={() => ready ? find(true) : document.getElementById('open-project')?.click()}
+              >
                 <MagnifyingGlass size={16} />
                 搜索<kbd>Ctrl K</kbd>
               </button>
               <ThemeSwitch theme={theme} onChange={setTheme} />
               <AccentPicker />
-              <IconButton
-                icon={ArrowClockwise}
-                label="刷新项目数据"
-                onClick={() => load().then(() => notify('已刷新'))}
-              />
-              <button className="icon-btn relative" aria-label="查看发给我的汇报" onClick={() => nav('reports')}>
+              <IconButton icon={ArrowClockwise} label="刷新项目数据" onClick={reload} />
+              <button className="icon-btn relative" aria-label="查看发给我的汇报" disabled={!active} onClick={() => nav('reports')}>
                 <Bell size={18} />
                 {unread > 0 && <i className="newdot" />}
               </button>
@@ -217,10 +210,10 @@ function App() {
               </div>
             </div>
           </aside>
-          <main>
+          <main id="project-view" aria-busy={!catalog && !ready && !error}>
             <div className="pagehead">
               <h1>{focusDept ? departments.find((d) => d.id === focusDept)?.name : labels[page][0]}</h1>
-              {page === 'org' && !focusDept && (
+              {ready && page === 'org' && !focusDept && (
                 <span className="caption">
                   {departments.length} 个部门<span>·</span>
                   {members.length} 名成员
@@ -231,9 +224,13 @@ function App() {
                   全部部门
                 </button>
               )}
-              {page === 'org' && <ProjectPulse />}
+              {ready && page === 'org' && <ProjectPulse />}
             </div>
-            {page === 'org' ? (
+            {!catalog && !ready ? (
+              <div className="empty text-muted" role="status">
+                {error ? <button className="btn" onClick={reload}>重新加载项目</button> : '正在加载项目…'}
+              </div>
+            ) : page === 'org' ? (
               <Org key={project.id + focusDept} views={orgViews} />
             ) : (
               <React.Suspense
@@ -243,7 +240,7 @@ function App() {
                   </div>
                 }
               >
-                <Pages key={page + project.id} />
+                <Pages key={catalog ? 'projects' : page + project.id} />
               </React.Suspense>
             )}
           </main>

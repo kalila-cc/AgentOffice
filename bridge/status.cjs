@@ -54,33 +54,34 @@ function packSummary(p) {
 }
 
 // Infer only to prompt a review of unclassified teams. A name is not a staffing decision.
-function engineeringPlan({ project, departments, members }) {
-  if (project.hasDevelopment === false) return;
+function staffingPlan({ project, departments, members }) {
   const inferred = (d) => !d.discipline || d.discipline === 'auto';
   const developing = /研发|软件开发|程序开发|前端|后端|客户端开发|服务端开发|程序员|开发工程师|^开发[组部]?$|\b(?:engineering|development|developer)\b/i;
   const candidates = {
     quality: /质量|质保|测试|\b(?:qa|testing|quality)\b/i,
     architecture: /架构|\barchitecture\b/i,
+    art: /美术|原画|插画|视觉设计|\b(?:art|artists?|illustration)\b/i,
   };
   const byId = new Map(departments.map((d) => [d.id, d]));
-  if (
-    !project.hasDevelopment &&
-    !departments.some((d) => d.discipline === 'development' || (inferred(d) && developing.test(d.name))) &&
-    !members.some((m) => {
+  const development = project.hasDevelopment ?? (
+    departments.some((d) => d.discipline === 'development' || (inferred(d) && developing.test(d.name))) ||
+    members.some((m) => {
       const d = byId.get(m.departmentId);
       return d && inferred(d) && m.kind === 'worker' && developing.test(m.role);
     })
-  )
-    return;
+  );
 
   // Use the full roster even if the caller requested a single row per page.
   const teams = new Map();
   for (const d of departments) {
-    const kind = inferred(d)
+    // Earlier guides used "other" for art. Suggest confirming an existing
+    // team before creating one, without changing its tag or members.
+    const legacyArt = d.discipline === 'other' && candidates.art.test(d.name);
+    const kind = legacyArt ? 'art' : inferred(d)
       ? Object.keys(candidates).find((k) => candidates[k].test(d.name))
       : d.discipline;
-    if (kind === 'quality' || kind === 'architecture')
-      teams.set(d.id, { kind, confirmed: !inferred(d), departmentId: d.id, workers: 0, unbound: 0 });
+    if (Object.hasOwn(candidates, kind))
+      teams.set(d.id, { kind, confirmed: d.discipline === kind, departmentId: d.id, workers: 0, unbound: 0 });
   }
   for (const m of members) {
     const team = teams.get(m.departmentId);
@@ -102,12 +103,25 @@ function engineeringPlan({ project, departments, members }) {
     const state = !confirmed ? 'confirm' : !workers ? 'noWorkers' : unbound ? 'unbound' : 'staffed';
     return { state, departmentId, workers, unbound };
   }
-  return {
-    source: project.hasDevelopment ? 'declared' : 'inferred',
-    quality: coverage('quality'),
-    architecture: coverage('architecture'),
-    guide: 'engineering',
-  };
+  const result = {};
+  if (development) {
+    result.engineering = {
+      source: project.hasDevelopment ? 'declared' : 'inferred',
+      quality: coverage('quality'),
+      architecture: coverage('architecture'),
+      guide: 'engineering',
+    };
+  }
+  if (project.hasArt !== false) {
+    const art = coverage('art');
+    if (project.hasArt || art.departmentId || members.some((m) => m.kind === 'worker' && candidates.art.test(m.role))) {
+      result.art = {
+        ...art, source: project.hasArt ? 'declared' : 'inferred',
+        recommended: true, effort: 'high', guide: 'project',
+      };
+    }
+  }
+  return result;
 }
 
 function buildStatus(raw, view, limit) {
@@ -250,6 +264,15 @@ function buildStatus(raw, view, limit) {
         ),
       });
     if (p.status === 'blocked') {
+      if (p.scopeRequestId) {
+        row.scopeRequestId = p.scopeRequestId;
+        row.updatedAt = p.updatedAt;
+        row.next = scope.type === 'personal'
+          ? '已向直属主管提交范围问题。等确认，不重复发问、不轮询。'
+          : scope.type === 'project'
+            ? '直属主管先确认范围，超出权限再由项目负责人协调。'
+            : '请核对原任务和授权，用 updatePack 同时明确 writeScope 和 readOnlyScope。只标为已读不能恢复任务。';
+      }
       blocked.push(row);
       continue;
     }
@@ -287,15 +310,18 @@ function buildStatus(raw, view, limit) {
     if (!quietPhase(row.phase)) noisy = true;
     chosen.add(m.id);
     if (row.workload === 'heavy') heavy = true;
+    const task = allPacks.get(row.id);
     dispatch.push({
       packId: row.id,
       memberId: m.id,
+      ...(task.writeScope ? { writeScope: task.writeScope, readOnlyScope: task.readOnlyScope } : { needsScopeCheck: true }),
+      updatedAt: task.updatedAt,
       memberStatus: m.status,
       thinking: m.effort,
       ...(row.status === 'rework' ? { reason: 'rework' } : {}),
       hasSession: Boolean(m.sessionId),
       workload: row.workload,
-      ...(row.phase && { phase: row.phase, updatedAt: row.updatedAt, resumePhase: !!row.resumePhase }),
+      ...(row.phase && { phase: row.phase, resumePhase: !!row.resumePhase }),
     });
   }
   const review = raw.packs
@@ -305,10 +331,11 @@ function buildStatus(raw, view, limit) {
       reviewerId: p.reviewerId,
       revision: p.revision,
       forScope: staffIds.has(p.reviewerId),
+      ...(scope.memberId && { isReviewer: scope.memberId === p.reviewerId }),
       ...(staffIds.has(p.reviewerId) && { thinking: byId.get(p.reviewerId).effort }),
       ...(p.reviewing && { inProgress: true }),
     }))
-    .sort((a, b) => Number(b.forScope) - Number(a.forScope));
+    .sort((a, b) => Number(!!b.isReviewer) - Number(!!a.isReviewer) || Number(b.forScope) - Number(a.forScope));
   const unread = raw.reports
     .filter((r) => r.toId === scope.recipient && !r.read)
     .sort((a, b) => priority[a.level] - priority[b.level]);
@@ -335,21 +362,32 @@ function buildStatus(raw, view, limit) {
     unmet: page(unmet, limit),
     review: {
       ...page(review, limit),
-      ...(review.some((r) => r.forScope)
+      ...(review.some((r) => r.isReviewer ?? r.forScope)
         ? {
             onStart:
-              '指定验收人开始检查前调用 updateMember，actorId 和 memberId 均填自己，activity=review，带 packId 和 expectedRevision。inProgress=true 时勿重复派工。reviewPack 自动结束。',
+              'forScope 表示范围，只有指定验收人用 updateMember 登记 activity=review，带 packId 和 expectedRevision。inProgress=true 时勿重复登记或派工。reviewPack 自动结束。',
             onFailure:
-              '仅指定验收人用 reviewPack 退回原任务，写明问题和复验标准。一线原执行人返工，旧管理者任务先移交一线，不代修。',
+              '指定验收人用 reviewPack 合并问题退回原任务，不代修。原执行人返工后只复验缺陷与受影响路径，按风险补测。',
           }
         : {}),
     },
     ready: page(ready, limit),
+    ...(scope.type === 'personal' && {
+      supervisorId: raw.departments.find((d) => d.id === scope.departmentId)?.leadId,
+      scopeHint: '范围有歧义先暂停相关操作。原执行人用 blockPack(needsClarification=true) 请直属主管确认，旧客户端的 reason 以“范围待确认 · ”开头。其他问题用 report，不直接询问用户。',
+    }),
     ...(scope.type !== 'personal'
       ? {
           delegation: {
+            ...(scope.type === 'project' && {
+              completion: '本次用户任务全部完成并核对交付后，项目负责人只发一次 report，actorId 和 fromId 均填本人，completed=true。旧工具不支持该字段时用「【任务完成】」开头。进度、等待和单项验收不标完成。',
+            }),
+            scope: '派工、续办、返工都分列可修改和只读范围，说明适用阶段。旧任务 needsScopeCheck 需核对原授权。先由主管澄清，超出权限再逐级上报。',
             rule: '仅一线成员可执行。项目负责人和部门主管只查阅、调度、运行现有检查和验收，禁止改源码、测试、配置或素材。',
-            thinking: '创建和继续 Codex 会话时显式传 thinking。开发岗默认 xhigh，纯整理用 medium，质量与架构由负责人判断。登记值不代表实际运行档位。',
+            ...(project.hasDevelopment !== false && raw.departments.some((d) => d.discipline === 'quality') && {
+              review: '研发自检核心路径，质量组一人在原任务正式验收与复验。上级只抽看整体体验和交付目标，不另开单或逐项重跑。版本变化、异常或证据不足交质量组补验。',
+            }),
+            thinking: '创建和继续 Codex 会话时显式传 thinking。开发岗默认 xhigh，美术组默认 high，纯整理用 medium，质量与架构由负责人判断。登记值不代表实际运行档位。',
             ...(checkEffort.length && {
               checkEffort: {
                 ...page(checkEffort, limit),
@@ -379,9 +417,9 @@ function decisionView(store, args) {
   const view = select(raw, args);
   const { scope, staffIds, related, deps } = view;
   const signature = tag([scope.type, scope.projectId, scope.departmentId, scope.memberId]);
-  const engineering = scope.type === 'project' ? engineeringPlan(raw) : undefined;
+  const plan = scope.type === 'project' ? staffingPlan(raw) : {};
   const baseShape = scope.type === 'project'
-    ? (engineering ? tag(engineering) : 'all')
+    ? (plan.art ? tag(plan) : plan.engineering ? tag(plan.engineering) : 'all')
     : tag([[...staffIds], [...related], [...deps]]);
   const activities = raw.members.filter((m) => m.activity && (staffIds.has(m.id) || related.has(m.activity.packId)));
   const shape = activities.length ? tag([baseShape, activities.map((m) => m.activity.id)]) : baseShape;
@@ -419,7 +457,7 @@ function decisionView(store, args) {
       .map(({ id, title, version, departmentId }) => ({ id, title, version, departmentId }));
     return {
       ...buildStatus(raw, view, limit),
-      ...(engineering && { engineering }),
+      ...plan,
       context: { revision, ...page(index, limit) },
       cursor: cursorFor(newest),
     };

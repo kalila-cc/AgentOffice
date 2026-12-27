@@ -1,5 +1,6 @@
-import { Panorama } from './Art';
+import { Panorama, ProjectCover } from './Art';
 import { WorkSheen } from './WorkSheen';
+import { WaitLine } from './WaitMap';
 import SharedContext from './SharedContext';
 import HeavyLog from './HeavyLog';
 import React, { useState } from 'react';
@@ -26,6 +27,7 @@ import {
 } from '@phosphor-icons/react';
 import {
   useDesk,
+  useViewState,
   Select,
   Avatar,
   CopyBtn,
@@ -54,7 +56,7 @@ function Search({ value, update, placeholder }) {
   );
 }
 function ProjectList() {
-  const { data, go } = useDesk(),
+  const { data, go, tabs } = useDesk(),
     [search, setSearch] = useState('');
   const [archived, setArchived] = useState(false);
   const projects = data.projects.filter(
@@ -76,11 +78,15 @@ function ProjectList() {
       <div className="projects-grid">
         {projects.map((p) => (
           <button className="project-tile" key={p.id} onClick={() => go(p.id)}>
-            <Panorama variant={p.name.length % 3} />
+            <ProjectCover project={p} />
             <div className="p-5 grow flex flex-col">
               <div className="flex items-center gap-2 mb-2">
-                <h2 className="truncate">{p.name}</h2>
-                {p.id === data.project.id && <span className="sample">当前</span>}
+                <h2 className="truncate" title={p.name}>{p.name}</h2>
+                {p.id === tabs.active ? (
+                  <span className="sample shrink-0">当前</span>
+                ) : (
+                  tabs.ids.includes(p.id) && <span className="count shrink-0">已打开</span>
+                )}
                 <CaretRight className="ml-auto shrink-0" />
               </div>
               <p className="text-muted line-clamp-2 text-[13px] mb-5" title={p.description}>
@@ -117,6 +123,7 @@ function ProjectList() {
     </>
   );
 }
+
 function Board({ items }) {
   const { data, byId, viewTask } = useDesk();
   const columns = [
@@ -162,6 +169,7 @@ function Board({ items }) {
                     {p.title}
                   </strong>
                   <p className="line-clamp-2">{p.description}</p>
+                  <WaitLine task={p} />
                   {(state === 'working' || (p.phase && state === 'todo' && p.progress > 0)) && (
                     <div className="flex items-center gap-2 mb-3">
                       <Progress value={p.progress} />
@@ -185,10 +193,10 @@ function Board({ items }) {
 }
 function PackTable({ review }) {
   const { data, byId, viewTask } = useDesk(),
-    [s, filter] = useState(review ? 'review' : 'all'),
-    [query, search] = useState(''),
-    [owner, choose] = useState(''),
-    [board, setBoard] = useState(() => !review && localStorage.getItem('pack-mode') !== 'list');
+    [s, filter] = useViewState('status', review ? 'review' : 'all'),
+    [query, search] = useViewState('query', ''),
+    [owner, choose] = useViewState('owner', ''),
+    [board, setBoard] = useViewState('board', () => !review && localStorage.getItem('pack-mode') !== 'list');
   const items = data.packs
     .filter(
       (p) =>
@@ -328,13 +336,26 @@ function PackTable({ review }) {
   );
 }
 function Reports() {
-  const { data, byId } = useDesk(),
-    [to, choose] = useState('user'),
-    [only, filter] = useState(false);
+  const { data, byId, reportTarget, targetReport } = useDesk(),
+    [to, choose] = useViewState('recipient', 'user'),
+    [only, filter] = useViewState('unread', false);
+  React.useLayoutEffect(() => {
+    if (reportTarget?.projectId !== data.project.id) return;
+    if (to !== 'user' || only) {
+      choose('user');
+      filter(false);
+      return;
+    }
+    const row = document.getElementById('report-' + reportTarget.reportId);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: 'center' });
+    targetReport(null);
+  }, [reportTarget, data, to, only]);
   const match = (r) => to === 'all' || (r.toId || 'user') === to;
   const list = data.reports.filter((r) => match(r) && (!only || !r.read));
   const groups = Object.groupBy(list, (r) =>
-    r.level === 'normal' ? r.fromId + '-' + r.createdAt.slice(0, 10) + '-' + r.toId : r.id,
+    !r.completed && r.level === 'normal' ? r.fromId + '-' + r.createdAt.slice(0, 10) + '-' + r.toId : r.id,
   );
   return (
     <>
@@ -363,7 +384,7 @@ function Reports() {
         </div>
       </div>
       <p className="mb-4 text-[13px] text-muted">
-        普通汇报按天合并，发件人和收件人相同的放在一起。重要和紧急汇报单独列出。
+        只有项目负责人提交完成汇报时，才会发送系统通知。普通汇报按天合并。
       </p>
       <div className="reports">
         {!list.length && (
@@ -389,16 +410,17 @@ function Reports() {
             const r = rows[0],
               m = byId[r.fromId];
             return (
-              <article key={r.id} className="report">
+              <article key={r.id} className="report" id={'report-' + r.id} tabIndex={-1}>
                 <div className="flex gap-2.5 items-center mb-2.5">
                   <Avatar m={m} size={30} />
                   <b>{m.name}</b>
                   <ArrowRight size={14} className="text-muted" />
                   {byId[r.toId]?.name || '你'}
-                  <span className={'status s-' + r.level}>
+                  {r.completed && <span className="status s-done">任务完成</span>}
+                  {(!r.completed || r.level !== 'normal') && <span className={'status s-' + r.level}>
                     {reportLabels[r.level]}
                     {rows.length > 1 ? ' · ' + rows.length + ' 条' : ''}
-                  </span>
+                  </span>}
                   <span className="ml-auto subtle">{time(r.createdAt)}</span>
                 </div>
                 {rows.map((x) => (
@@ -422,8 +444,8 @@ function activityText({ text, packId }) {
 
 function Log() {
   const { data, viewTask } = useDesk(),
-    [heavy, setHeavy] = useState(false),
-    [s, query] = useState(''),
+    [heavy, setHeavy] = useViewState('heavy', false),
+    [s, query] = useViewState('query', ''),
     [cap, limit] = useState(100);
   const tabs = (
     <div className="tabs">

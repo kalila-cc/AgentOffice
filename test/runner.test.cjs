@@ -266,6 +266,21 @@ test('repeat starts are locked; shutdown and cancellation persist blocking witho
   await assert.rejects(runner.run(packId, cwd), /关闭/);
 });
 
+test('托管任务说明分列可修改和只读范围，范围冲突只交直属主管', async (t) => {
+  const { store, runner, cwd, packId, get } = fixture(t, (job) => {
+    assert.match(job.prompt, /"可修改范围":"动作图","只读范围":"原画"/);
+    assert.match(job.prompt, /不直接询问用户/);
+    job.onThread(randomUUID());
+    return { ...completed, status: 'blocked', summary: '范围待确认 · 是否包含分层文件？' };
+  });
+  const actorId = get().reviewerId;
+  store.call('updatePack', { packId, actorId, writeScope: '动作图', readOnlyScope: '原画' });
+  const paused = await runner.run(packId, cwd);
+  assert.equal(paused.toId, actorId);
+  assert.equal(paused.scopeRequestId, get().scopeRequestId);
+  assert.equal(store.call('inbox', { memberId: actorId }).length, 1);
+});
+
 test('missing artifacts and structured blockers never auto-submit', async (t) => {
   let launches = 0;
   const { runner, cwd, packId, get } = fixture(t, (job) => {

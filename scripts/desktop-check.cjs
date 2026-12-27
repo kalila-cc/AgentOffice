@@ -6,7 +6,7 @@ const { values: { only }, positionals } = require('node:util').parseArgs({
   options: { only: { type: 'string' } },
   allowPositionals: true,
 });
-const scopes = ['activity', 'sync', 'sessions', 'zoom', 'org', 'theme', 'controls', 'boundary', 'resources', 'phases'];
+const scopes = ['notifications', 'waits', 'scope', 'cover', 'tabs', 'activity', 'sync', 'sessions', 'zoom', 'org', 'theme', 'controls', 'boundary', 'resources', 'phases'];
 if (positionals.length > 1 || (only !== undefined && !scopes.includes(only))) {
   console.error('Usage: desktop-check.cjs [exe] [--only=' + scopes.join('|') + ']');
   process.exit(1);
@@ -167,6 +167,239 @@ async function verifySessions(p, { projectId, idle, running, ended, replacement 
   }
 }
 
+function waitFixture() {
+  const s = new Store(db, { capacity: () => ({ maxHeavy: 3 }) });
+  try {
+    const projectId = s.call('createProject', { name: '海岸协作演示', leadName: '青禾' }).id;
+    const dept = (name, leadName) => s.call('createDepartment', { projectId, name, leadName }).id;
+    const art = dept('场景设计', '小秋'), dev = dept('交互与导览', '小陆'), qa = dept('质量组', '小安');
+    const worker = (departmentId, name, role) => s.call('createMember', { departmentId, name, role }).id;
+    const reviewerId = worker(qa, '小冬', '功能验收与回归审查');
+    const make = (assigneeId, title, dependsOn = []) => ({
+      actorId: assigneeId, packId: s.call('createPack', { projectId, title, assigneeId, reviewerId, dependsOn }).id,
+    });
+    const film = make(worker(dev, '小夏', '桌面与发布'), '录制同版的灯塔与海鸥实景');
+    s.call('startPack', film);
+    s.call('progressPack', { ...film, progress: 71, note: '三处取景已完成。' });
+    const bridge = make(worker(dev, '小林', '航路与寻路验证'), '检查沿海步道的转弯与通行情况');
+    const bird = make(worker(art, '小雨', '居民与动物动画'), '小海鸥起飞和落地动作');
+    const scene = make(worker(art, '小周', '渲染与内存优化'), '海边广场的旗帜与风动效果');
+    for (const task of [bridge, bird]) {
+      s.call('startPack', task);
+      s.call('submitPack', { ...task, output: '自检通过', ...(task === bridge && { evidencePackId: film.packId }) });
+    }
+    s.call('blockPack', { ...scene, needsClarification: true, reason: '取景时是否允许更新现有对照图？' });
+    const integrator = worker(dev, '小陈', '界面与输入');
+    const final = make(integrator, '全项目总验收', [scene.packId]);
+    const handover = make(integrator, '整合海岸场景并交接正式版',
+      [bridge.packId, film.packId, bird.packId, scene.packId]);
+    const age = s.db.prepare('UPDATE events SET createdAt=? WHERE packId=?');
+    for (const [task, seconds] of [[film, 1350], [bridge, 963], [bird, 725], [scene, 484], [final, 4500], [handover, 184]])
+      age.run(new Date(Date.now() - seconds * 1000).toISOString(), task.packId);
+    return { film, bird, bridge, scene, handover, final, reviewerId, qa };
+  } finally { s.close(); }
+}
+
+// A shared card is valid, but every waiting member must have their own
+// selectable origin and path. A count alone would miss duplicate origins.
+async function verifyWaitCoverage(p) {
+  const inspect = (selector, key) => p.locator(selector).evaluateAll((els, attr) =>
+    els.map((el) => el.dataset[attr]).sort(), key);
+  const ids = await inspect('.waiting-members button', 'member');
+  assert.ok(ids.length > 0);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(await inspect('.wait-graph [data-waiter]', 'waiter'), ids);
+  assert.deepEqual(await inspect('.wait-path', 'from'), ids);
+}
+
+async function verifyWaits(app, p, visit, { film, bird, bridge, scene, handover, final, reviewerId, qa }) {
+  const shot = async (name) => {
+    if (process.env.AGENTOFFICE_SCREENSHOTS)
+      await p.screenshot({ path: path.join(root, 'work', 'waits-' + name + '.png') });
+  };
+  const resize = async (size) => {
+    await app.evaluate(({ BrowserWindow }, dims) => BrowserWindow.getAllWindows()[0].setSize(...dims), size);
+    await p.waitForTimeout(290);
+  };
+  await resize([1510, 948]);
+  await p.locator('.twig .member .wait-line').first().waitFor();
+  assert.equal(await p.locator('.twig .member .wait-line').count(), 4);
+  assert.match(await p.locator('.twig .member').filter({ hasText: '小陈' }).innerText(), /整合海岸场景.*交接正式版/s);
+  const waiting = await p.locator('.tree .member:has(.status.s-waiting) strong').allTextContents();
+  await shot('tree');
+  await p.locator('.wait-shortcut').first().click();
+  const detail = p.locator('.wait-inspector');
+  await detail.waitFor();
+  assert.equal(await p.locator('.wait-head span').first().innerText(), '等待关系（9） · 每人一项');
+  assert.deepEqual((await p.locator('.waiting-members b').allTextContents()).sort(), waiting.sort());
+  await verifyWaitCoverage(p);
+  assert.equal(await p.locator('.wait-tabs').count(), 0);
+  const box = (t) => p.locator('.wait-graph [data-task="' + t.packId + '"]');
+  assert.equal(await p.locator('.k-confirm').count(), 1);
+  assert.equal(await p.locator('.k-reviewer').count(), 1);
+  assert.equal(await p.locator('.k-dependency').count(), 1);
+  assert.equal(await p.locator('.wait-path').count(), 9);
+  assert.equal(await box(final).count(), 0);
+  for (const t of [handover, bridge, bird, scene, film]) assert.equal(await box(t).count(), 1);
+  assert.match(await p.locator('.wait-big').innerText(), /3分/);
+  const [a, b, c] = await Promise.all([handover, bridge, film].map((t) => box(t).boundingBox()));
+  assert.ok(a.x + a.width < b.x && b.x + b.width < c.x);
+  assert.equal(await p.locator('.wait-path[data-traced]').count(), 4);
+  await p.locator('.waiting-members button').filter({ hasText: '小陆' }).click();
+  await detail.getByText('前置阻塞', { exact: true }).waitFor();
+  assert.equal(await detail.locator('.wait-follow').count(), 2);
+  assert.match(await detail.innerText(), /小陆.*小陈.*小林.*小夏/s);
+  assert.equal(await p.locator('.k-department[aria-pressed=true]').count(), 1);
+  assert.equal(await p.locator('.wait-path[data-traced]').count(), 3);
+  await box(bridge).getByText('等验收材料').waitFor();
+  await p.locator('.k-evidence').click();
+  assert.match(await detail.innerText(), /小夏/);
+  const before = await p.locator('.wait-big').innerText();
+  assert.match(before, /16分/);
+  await p.waitForFunction((old) => document.querySelector('.wait-big').innerText !== old, before);
+  await shot('dark');
+  await detail.locator('.wait-follow').first().click();
+  await detail.getByText('前置任务', { exact: true }).waitFor();
+  await p.locator('.k-scope').click();
+  await detail.getByText('取景时是否允许更新现有对照图？').waitFor();
+  await box(handover).click();
+  await detail.getByText('查看任务', { exact: true }).click();
+  await p.locator('dialog[open] .task-waits').waitFor();
+  assert.equal(await p.locator('.task-waits .wait-duration').count(), 4);
+  await p.keyboard.press('Escape');
+  await p.locator('.dept-choice').selectOption(qa);
+  await p.locator('.k-scope').waitFor({ state: 'hidden' });
+  await p.locator('.k-review').waitFor();
+  assert.deepEqual(await p.locator('.waiting-members b').allTextContents(), ['小冬']);
+  await p.locator('.dept-choice').selectOption('');
+  await p.getByRole('switch', { name: '深色模式' }).click();
+  await resize([1024, 720]);
+  await p.locator('.k-evidence').click();
+  await shot('light');
+  assert.ok(await p.locator('.wait-viewport').evaluate((el) => el.scrollWidth <= el.clientWidth));
+  assert.ok(await p.locator('.wait-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+  const s = new Store(db);
+  try {
+    s.call('submitPack', { ...film, output: '交付实景录屏' });
+    await p.locator('.k-evidence').waitFor({ state: 'hidden', timeout: 7500 });
+    assert.equal(await p.locator('.k-review').count(), 3);
+    const reviewer = p.locator('.wait-dest').filter({ hasText: '小冬' });
+    assert.equal(await reviewer.count(), 1);
+    await reviewer.getByText('待验收 3 项').waitFor();
+    const birdReview = p.locator('.k-review[data-wait^="' + bird.packId + '/"]');
+    await birdReview.click();
+    await detail.getByText('也在等小冬').waitFor();
+    s.call('updateMember', { actorId: reviewerId, memberId: reviewerId, packId: bird.packId,
+      activity: 'review', expectedRevision: 1 });
+    await birdReview.waitFor({ state: 'detached', timeout: 7500 });
+    assert.equal(await p.locator('.k-review').count(), 2);
+    assert.equal(await reviewer.count(), 1);
+    await reviewer.getByText(/验收中 1 项.*待验收 2 项/s).waitFor();
+    await verifyWaitCoverage(p);
+    await p.locator('.k-result[aria-pressed=true]').waitFor();
+    assert.equal(await p.locator('.wait-times time').count(), 1);
+    assert.doesNotMatch(await p.locator('.wait-area').innerText(), /等待记录|更多记录|已结束/);
+    assert.match(await detail.innerText(), /小海鸥起飞和落地动作/);
+    await detail.getByText('验收用时').waitFor();
+    await shot('reviewer');
+    assert.ok(await p.locator('.wait-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+    if (process.env.AGENTOFFICE_SCREENSHOTS) {
+      await p.getByRole('switch', { name: '深色模式' }).click();
+      await p.mouse.move(5, 5);
+      await resize([1510, 948]);
+      await shot('reviewer-wide');
+    }
+    await verifyViewer(p);
+    await visit('任务');
+    await p.locator('.task .wait-line').first().waitFor();
+    await visit('组织架构');
+    await p.locator('.wait-path').first().waitFor();
+    const projectId = s.call('getPack', scene).projectId;
+    const actorId = s.call('snapshot', { projectId }).project.leadId;
+    s.call('updatePack', { actorId, packId: handover.packId, dependsOn: [] });
+    await box(final).waitFor({ timeout: 7500 });
+    assert.equal(await box(handover).count(), 0);
+    assert.match(await p.locator('.k-dependency').innerText(), /1小时15分/);
+    s.call('updatePack', { actorId, packId: final.packId, dependsOn: [] });
+    s.call('updatePack', { actorId, packId: scene.packId, writeScope: '对照图', readOnlyScope: '正式页' });
+    for (const { packId } of [bird, bridge, film])
+      s.call('reviewPack', { packId, actorId: reviewerId, accept: true, expectedRevision: 1 });
+    // No explicit blockers remain. Show each assignment once and share
+    // the task cards with leads waiting on the same delivery.
+    await p.locator('.waiting-members h3').getByText('等待中的成员（5）').waitFor({ timeout: 7500 });
+    await verifyWaitCoverage(p);
+    assert.equal(await p.locator('.wait-path').count(), 5);
+    assert.equal(await p.locator('.wait-wires [data-context]').count(), 5);
+    assert.equal(await p.locator('.k-assigned .wait-duration').count(), 2);
+    assert.equal(await p.locator('.k-department .wait-duration,.k-project .wait-duration').count(), 0);
+    assert.equal(await p.locator('.wait-graph [data-task]').count(), 2);
+    assert.deepEqual((await p.locator('.waiting-members b').allTextContents()).sort(),
+      ['青禾', '小秋', '小陆', '小周', '小陈'].sort());
+    // A stage change releases the execution slot without creating a dependency.
+    s.call('updatePack', { actorId, packId: handover.packId, phases: ['development', 'build'] });
+    const started = s.call('startPack', handover);
+    s.call('progressPack', { ...handover, expectedUpdatedAt: started.updatedAt, progress: 52,
+      nextPhase: 'build', nextAction: '核对海岸场景后生成离线包' });
+    const worker = mockSession('task_complete', 'xhigh');
+    s.call('updateMember', { memberId: actorId, sessionId: mockSession('task_started', 'high').id });
+    s.call('updateMember', { memberId: scene.actorId, sessionId: worker.id });
+    await p.locator('.waiting-members h3').getByText('等待中的成员（4）').waitFor({ timeout: 7500 });
+    await p.locator('.waiting-members').getByText('小陈', { exact: true }).click();
+    await detail.getByText('核对海岸场景后生成离线包').waitFor();
+    assert.equal(await box(final).count(), 0);
+    assert.match(await box(handover).innerText(), /构建.*52%/s);
+    await p.locator('.k-assigned[aria-pressed=true] .wait-duration').waitFor();
+    assert.ok(await p.locator('.wait-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+    if (process.env.AGENTOFFICE_SCREENSHOTS) {
+      await p.mouse.move(5, 5);
+      await p.screenshot({ path: path.join(root, 'work', 'waits-pending.png'), animations: 'disabled' });
+    }
+    await resize([1024, 720]);
+    assert.ok(await p.locator('.wait-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+    assert.ok(await p.locator('.wait-viewport').evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await shot('pending-narrow');
+    s.call('startPack', scene);
+    worker.append('task_started');
+    await p.locator('.waiting-members h3').getByText('等待中的成员（3）').waitFor({ timeout: 7500 });
+    assert.deepEqual((await p.locator('.waiting-members b').allTextContents()).sort(), ['小秋', '小陆', '小陈'].sort());
+    assert.equal(await p.locator('.k-department').count(), 2);
+    assert.equal(await p.locator('.k-assigned').count(), 1);
+    await resize([1510, 948]);
+    await shot('pending-started');
+    await p.locator('.waiting-members button').filter({ hasText: '小秋' }).click();
+    await detail.locator('.boxlink').getByText('海边广场的旗帜与风动效果').waitFor();
+    assert.equal(await detail.locator('.wait-duration').count(), 0);
+    // A newly recorded dependency must extend the lead's existing path.
+    s.call('updatePack', { actorId, packId: handover.packId, dependsOn: [scene.packId] });
+    await p.locator('.k-dependency').waitFor({ timeout: 7500 });
+    await verifyWaitCoverage(p);
+    await p.locator('.waiting-members button').filter({ hasText: '小陆' }).click();
+    await detail.getByText('等小周的任务通过验收').waitFor();
+    await detail.locator('.wait-follow').getByText('海边广场的旗帜与风动效果').waitFor();
+    assert.equal(await detail.locator('.wait-big').count(), 0);
+    assert.equal(await detail.locator('.wait-follow .wait-duration').count(), 1);
+    assert.equal(await p.locator('.wait-path[data-traced]').count(), 2);
+    if (process.env.AGENTOFFICE_SCREENSHOTS) {
+      await p.mouse.move(5, 5);
+      await p.screenshot({ path: path.join(root, 'work', 'waits-lead.png'), animations: 'disabled' });
+    }
+    await detail.locator('.wait-follow').click();
+    await p.locator('.k-dependency[aria-pressed=true]').waitFor();
+    worker.append('task_complete');
+    for (const task of [scene, handover, final]) {
+      if (task !== scene) s.call('startPack', task);
+      s.call('submitPack', { ...task, output: '已交付' });
+      s.call('reviewPack', { packId: task.packId, actorId: reviewerId, accept: true, expectedRevision: 1 });
+    }
+    await p.locator('.wait-clear').waitFor({ timeout: 7500 });
+    await shot('clear');
+    await visit('任务');
+    await visit('组织架构');
+    await p.locator('.wait-clear').waitFor();
+    assert.equal(await p.locator('.wait-board,.wait-inspector').count(), 0);
+  } finally { s.close(); }
+}
+
 async function verifyViewer(p) {
   const controls = await p
     .locator('button, [role="button"], [role="menuitem"], select')
@@ -189,6 +422,8 @@ async function verifyBoundary(p) {
     'cancel',
     'updateMember',
     'reviewPack',
+    'report',
+    'openReport',
     'saveContext',
   ]) {
     const error = await p.evaluate(async (action) => {
@@ -602,6 +837,270 @@ async function expectFullTree(p) {
   });
 }
 
+function tabFixture() {
+  const s = new Store(db);
+  try {
+    const archive = s.call('createProject', { name: '样机测试' });
+    s.call('updateProject', { projectId: archive.id, archived: true });
+    const town = s.call('createProject', {
+      name: '晴空小镇 · 海岸步道', description: '为游客设计一条海岸步行路线，标出沿途的观景台、便利店和公交站。',
+    });
+    s.call('createDepartment', { projectId: town.id, name: '路线设计' });
+    s.call('createProject', {
+      name: '墨册', description: '整理一套插画作品集。第一阶段制作封面、目录和可以按主题浏览的缩略图。',
+    });
+  } finally { s.close(); }
+}
+
+async function verifyNotifications(app, p, visit) {
+  // Intercept the native boundary. Never register the test executable with
+  // Windows or send a test message to the user's desktop.
+  const notices = await app.evaluateHandle(({ app }) => {
+    const sent = [];
+    const entry = process.getBuiltinModule('node:path').join(app.getAppPath(), 'main.cjs');
+    const load = process.getBuiltinModule('node:module').createRequire(entry);
+    load('./core/notifications.cjs').createNotification = (options) => {
+      const notice = new (load('node:events').EventEmitter)();
+      notice.options = options;
+      notice.show = () => sent.push(notice);
+      return notice;
+    };
+    return sent;
+  });
+  const { invoke } = require('../bridge/tools.cjs');
+  const s = new Store(db);
+  try {
+    const town = s.call('list').find((x) => x.name.includes('晴空小镇'));
+    const sender = { actorId: town.leadId, fromId: town.leadId };
+    const tab = p.getByRole('tab', { name: town.name });
+    await tab.click();
+    await visit('汇报收件箱');
+    await p.getByLabel('只看未读').check();
+    await p.getByRole('button', { name: '关闭标签页 ' + town.name }).click();
+    await tab.waitFor({ state: 'detached' });
+    const manager = s.call('snapshot', { projectId: town.id }).departments[0].leadId;
+    invoke(s, 'report', { actorId: manager, fromId: manager, text: '部门交付完成。' });
+    invoke(s, 'report', { ...sender, text: '核心功能已完成，等待验收。', level: 'urgent' });
+    const receipt = invoke(s, 'report', { ...sender, text: '桥面修复已验证。', completed: true });
+    const until = Date.now() + 6500;
+    while (Date.now() < until && !(await notices.evaluate((sent) => sent.length))) await p.waitForTimeout(120);
+    const sent = await notices.evaluate((rows) => rows.map((n) => n.options));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].title, town.name + ' · 任务已完成');
+    assert.doesNotMatch(sent[0].body, /桥面修复/);
+    assert.equal(await tab.count(), 0);
+    await notices.evaluate((rows) => rows[0].emit('click'));
+    await p.getByRole('tab', { name: town.name, selected: true }).waitFor();
+    const report = p.locator('.report:focus');
+    await report.waitFor();
+    assert.match(await report.innerText(), /任务完成.*桥面修复已验证/s);
+    assert.equal(await p.getByLabel('只看未读').isChecked(), false);
+    assert.equal(s.call('snapshot', { projectId: town.id }).reports.find((r) => r.id === receipt.id).read, false);
+    invoke(s, 'report', { ...sender, text: '下一批正在安排。' });
+    await p.getByText('下一批正在安排。').waitFor();
+    assert.equal(await notices.evaluate((rows) => rows.length), 1);
+  } finally { s.close(); }
+}
+
+async function verifyCovers(p, visit) {
+  const { invoke } = require('../bridge/tools.cjs');
+  const s = new Store(db);
+  try {
+    const project = s.call('list').find((x) => x.name === '墨册');
+    const set = (args) => invoke(s, 'setProjectCover', { projectId: project.id, actorId: project.leadId, ...args });
+    const card = p.locator('.project-tile').filter({ hasText: project.name });
+    const overview = p.locator('.scenery');
+    const wait = { timeout: 6500 };
+    async function check(parent, info) {
+      const img = parent.locator('img.project-cover[src$="' + info.revision + '"]');
+      await img.waitFor(wait);
+      const actual = await img.evaluate(async (el) => {
+        await el.decode();
+        const { width, height } = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return { w: el.naturalWidth, h: el.naturalHeight, aspect: Math.round(width / height * 100), fit: style.objectFit,
+          centered: style.objectPosition, src: el.src };
+      });
+      assert.deepEqual(actual, {
+        w: info.width, h: info.height, aspect: 300, fit: 'cover', centered: '50% 50%',
+        src: 'agentoffice-cover://local/' + project.id + '/' + info.revision,
+      });
+    }
+    await p.getByRole('tab', { name: project.name }).click();
+    await overview.locator('canvas').waitFor();
+    const png = set({ imagePath: path.join(root, 'icon.png') }).cover;
+    await check(overview, png);
+    await visit('项目列表');
+    await check(card, png);
+    const other = p.locator('.project-tile').filter({ hasText: '晴空小镇' });
+    await other.locator('canvas').waitFor();
+    const samples = await p.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 320;
+      const c = canvas.getContext('2d');
+      c.fillStyle = '#3f4279';
+      c.fillRect(0, 0, 640, 320);
+      c.fillStyle = '#f7c574';
+      c.fillRect(0, 140, 640, 40);
+      return [canvas.toDataURL('image/jpeg'), canvas.toDataURL('image/webp')];
+    });
+    const jpg = set({ imageBase64: samples[0] }).cover;
+    assert.equal(jpg.mimeType, 'image/jpeg');
+    await check(card, jpg);
+    const webp = set({ imageBase64: samples[1] }).cover;
+    assert.equal(webp.mimeType, 'image/webp');
+    await check(card, webp);
+    await card.click();
+    await check(overview, webp);
+    await p.reload();
+    await check(overview, webp);
+    if (process.env.AGENTOFFICE_SCREENSHOTS)
+      await overview.screenshot({ path: path.join(root, 'work', 'cover.png') });
+    set({ clear: true });
+    await overview.locator('canvas').waitFor(wait);
+    await visit('项目列表');
+    await card.locator('canvas').waitFor();
+    assert.equal(await p.locator('img.project-cover').count(), 0);
+    await verifyViewer(p);
+  } finally { s.close(); }
+}
+
+async function verifyProjectTabs(app, p, visit) {
+  const town = '晴空小镇 · 海岸步道', ink = '墨册';
+  const tab = (name) => p.getByRole('tab', { name, exact: true });
+  const active = (name) => p.getByRole('tab', { name, exact: true, selected: true }).waitFor();
+  const order = () => p.locator('.project-tab [role=tab]').evaluateAll((els) => els.map((el) => el.ariaLabel));
+  const openProject = p.getByRole('button', { name: '打开项目', exact: true });
+  const search = p.getByPlaceholder('搜索任务');
+  const settle = () => p.waitForFunction(() => {
+    const buttons = document.querySelectorAll('.project-tab, .navlink.active i');
+    return [...buttons].every((el) => getComputedStyle(el).transform === 'none') &&
+      !document.querySelector('.appear')?.getAnimations().length;
+  });
+  const capture = async (name, height) => {
+    if (!process.env.AGENTOFFICE_SCREENSHOTS) return;
+    await p.mouse.move(12, 12);
+    await p.evaluate(() => document.fonts.ready);
+    await settle();
+    await p.screenshot({
+      path: path.join(root, 'work', 'project-tabs' + name + '.png'),
+      clip: { x: 0, y: 0, width: await p.evaluate(() => innerWidth), height },
+    });
+  };
+  await tab(ink).waitFor();
+  assert.deepEqual((await order()).sort(), [ink, town].sort());
+  await tab(ink).click();
+  await visit('项目列表');
+  await p.locator('.project-tile .sample').waitFor();
+  await capture('', 598);
+  await p.getByRole('switch', { name: '深色模式' }).click();
+  await verifyTheme(p, 'light');
+  await capture('-light', 155);
+  await p.getByRole('switch', { name: '深色模式' }).click();
+  await verifyTheme(p, 'dark');
+  await p.locator('.project-tile').filter({ hasText: town }).click();
+  await active(town);
+  await p.locator('.zoomtools .mono').click();
+  await p.getByRole('button', { name: '缩小', exact: true }).click();
+  await p.locator('.zoomtools .mono', { hasText: '90%' }).waitFor();
+  await p.getByRole('button', { name: '成员列表' }).click();
+  await tab(ink).click();
+  await visit('任务');
+  await search.fill('只看墨册');
+  await p.keyboard.press('Control+Tab');
+  await active(town);
+  await p.getByRole('button', { name: '成员列表', pressed: true }).waitFor();
+  await p.getByRole('button', { name: '架构图', exact: true }).click();
+  assert.equal(await p.locator('.zoomtools .mono').innerText(), '90%');
+  await visit('任务');
+  assert.equal(await search.inputValue(), '');
+  await p.keyboard.press('Control+Shift+Tab');
+  await active(ink);
+  assert.equal(await search.inputValue(), '只看墨册');
+  await p.keyboard.press('Control+t');
+  const input = p.getByRole('textbox', { name: '查找项目' });
+  await input.waitFor();
+  await p.waitForFunction(() => document.activeElement.ariaLabel === '查找项目');
+  await capture('-picker', 405);
+  await input.fill('样机');
+  await input.press('Enter');
+  await active('样机测试');
+  await tab('样机测试').getByText('已归档').waitFor();
+  await openProject.click();
+  await p.locator('#project-picker button').filter({ hasText: ink }).click();
+  assert.equal((await order()).length, 3);
+  await tab('样机测试').click({ button: 'middle' });
+  await active(ink);
+  assert.equal((await order()).length, 2);
+  const before = await order();
+  const first = await tab(before[0]).boundingBox(), second = await tab(before[1]).boundingBox();
+  await p.mouse.move(first.x + 40, first.y + 15);
+  await p.mouse.down();
+  await p.mouse.move(second.x + 56, second.y + 15, { steps: 8 });
+  await p.mouse.up();
+  assert.deepEqual(await order(), before.reverse());
+  await p.keyboard.press('Control+1');
+  await active(before[0]);
+  await p.reload();
+  await active(before[0]);
+  assert.deepEqual(await order(), before);
+  await p.keyboard.press('Control+Shift+t');
+  await active('样机测试');
+  await tab(before[0]).click({ button: 'right' });
+  await p.getByRole('button', { name: '关闭右侧标签页' }).click();
+  assert.deepEqual(await order(), [before[0]]);
+  await p.keyboard.press('Control+w');
+  await p.locator('.project-tile').first().waitFor();
+  assert.deepEqual(await order(), []);
+  assert.equal(await p.locator('.project-tile .sample').count(), 0);
+  await p.reload();
+  await p.locator('.project-tile').first().waitFor();
+  assert.deepEqual(await order(), []);
+  await p.keyboard.press('Control+Shift+t');
+  await active(before[0]);
+  await openProject.click();
+  await p.locator('#project-picker button').filter({ hasText: '浮岛物语' }).click();
+  await active('浮岛物语');
+  await p.getByRole('button', { name: '关闭标签页 浮岛物语' }).click();
+  await active(before[0]);
+
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1024, 680));
+  const s = new Store(db);
+  try {
+    for (let i = 0; i < 9; i++) s.call('createProject', { name: '工作区 ' + i + ' 的超长项目名称测试' });
+  } finally { s.close(); }
+  await p.getByRole('button', { name: '刷新项目数据' }).click();
+  await p.waitForFunction(() => document.querySelectorAll('.project-tab').length === 10);
+  await active(before[0]);
+  await p.keyboard.press('Control+9');
+  await settle();
+  await p.waitForFunction(() => {
+    const strip = document.querySelector('.project-strip');
+    const tab = strip.querySelector('[aria-selected=true]').getBoundingClientRect();
+    return strip.scrollLeft > 0 && tab.right <= strip.getBoundingClientRect().right + 1 &&
+      tab.left >= strip.getBoundingClientRect().left - 1;
+  });
+  await capture('-narrow', 135);
+  assert.ok(await p.evaluate(() => {
+    const right = (sel) => document.querySelector(sel).getBoundingClientRect().right;
+    return right('#open-project') < document.querySelector('.findbtn').getBoundingClientRect().left &&
+      right('.titlebar > .ml-auto') <= innerWidth - 140;
+  }));
+  const strip = p.locator('.project-strip');
+  const offset = await strip.evaluate((el) => el.scrollLeft);
+  await p.getByRole('button', { name: '向左滚动标签页' }).click();
+  assert.ok(await strip.evaluate((el) => el.scrollLeft) < offset);
+  await p.keyboard.press('Control+1');
+  await active(before[0]);
+  await p.waitForFunction(() => document.querySelector('.project-strip').scrollLeft === 0);
+  await tab(before[0]).click({ button: 'right' });
+  await p.getByRole('button', { name: '关闭其他标签页' }).click();
+  assert.deepEqual(await order(), [before[0]]);
+  assert.equal(await p.getByRole('button', { name: '向左滚动标签页' }).count(), 0);
+  await verifyViewer(p);
+}
+
 async function verifyWheelZoom(p) {
   const zoom = p.locator('.zoomtools .mono');
   const canvas = p.locator('.canvas-scroll');
@@ -978,18 +1477,39 @@ async function verifyViews(app, p) {
       env: { ...process.env, CODEX_HOME: codexHome, AGENTOFFICE_DB: db },
       timeout: 20000,
     });
-  let staged, leadId, reviewSession;
+  let staged, leadId, reviewSession, ownerSession;
+  if (['tabs', 'cover', 'notifications'].includes(only)) tabFixture();
   if (only === 'sessions') staged = sessionFixture();
+  if (only === 'waits') staged = waitFixture();
+  if (only === 'scope') {
+    const s = new Store(db);
+    const { invoke } = require('../bridge/tools.cjs');
+    try {
+      const projectId = s.call('createProject', { name: '范围确认' }).id;
+      const dept = s.call('createDepartment', { projectId, name: '研发组' });
+      const worker = s.call('createMember', { departmentId: dept.id, name: '小雨', role: '工程师' });
+      const task = invoke(s, 'createPack', {
+        projectId, actorId: dept.leadId, assigneeId: worker.id, title: '桥梁光照修复',
+        description: '修正经过桥柱时的亮度跳变。', criteria: '验证桥柱和桥面亮度平稳。',
+        writeScope: '仅桥梁光照源码', readOnlyScope: '正式页、预览和取景证据',
+      });
+      const pause = invoke(s, 'blockPack', {
+        packId: task.id, actorId: worker.id, needsClarification: true, reason: '是否允许修改既有光照测试？',
+      });
+      staged = { actorId: dept.leadId, packId: task.id, expectedUpdatedAt: pause.updatedAt };
+    } finally { s.close(); }
+  }
   const firstLines = '质量组和架构组已就位。原有三个组继续开发。';
   const originalReport = firstLines + '已核对所有会话绑定，两组均为 staffed，未绑定 0。详细检查记录已附在各自的任务中。';
   if (only === 'sync') {
     const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
     try {
-      const project = s.call('createProject', { name: '验收同步' });
+      ownerSession = mockSession('task_complete', 'high');
+      const project = s.call('createProject', { name: '验收同步', sessionId: ownerSession.id });
       const projectId = project.id;
       leadId = project.leadId;
       s.call('report', { fromId: leadId, text: originalReport });
-      const dev = s.call('createDepartment', { projectId, name: '研发组' });
+      const dev = s.call('createDepartment', { projectId, name: '研发组', leadName: '阿宁' });
       const qa = s.call('createDepartment', { projectId, name: '质量组' });
       const worker = s.call('createMember', { departmentId: dev.id, name: '小雨', role: '工程师' });
       reviewSession = mockSession('task_complete', 'high');
@@ -1020,7 +1540,7 @@ async function verifyViews(app, p) {
       const dev = s.call('progressPack', { ...staged, progress: 20, nextPhase: 'development', expectedUpdatedAt: start.updatedAt });
       s.call('progressPack', {
         ...staged, progress: 54, nextPhase: 'build', expectedUpdatedAt: dev.updatedAt,
-        note: '修复已完成，等待本机更新放行。',
+        note: '修复已完成，等待本机更新放行。', nextAction: '生成 Windows 安装包',
       });
     } finally { s.close(); }
   }
@@ -1041,10 +1561,38 @@ async function verifyViews(app, p) {
       assert.equal(await app.evaluate(({ app }) => app.getVersion()), require('../package.json').version);
       await p.locator('.tree .member').first().waitFor();
     }
-    if (only === 'sessions') {
+    if (only === 'notifications') {
+      await verifyNotifications(app, p, visit);
+    } else if (only === 'waits') {
+      await verifyWaits(app, p, visit, staged);
+    } else if (only === 'scope') {
+      await visit('任务');
+      await p.locator('.task').filter({ hasText: '桥梁光照修复' }).click();
+      const dialog = p.locator('dialog[open]');
+      const label = (name) => dialog.getByText(name, { exact: true });
+      for (const name of ['待主管确认范围', '是否允许修改既有光照测试？', '可修改范围', '仅桥梁光照源码', '只读范围', '正式页、预览和取景证据'])
+        await label(name).waitFor();
+      await verifyViewer(p);
+      if (process.env.AGENTOFFICE_SCREENSHOTS)
+        await dialog.screenshot({ path: path.join(root, 'work', 'scope.png') });
+      const s = new Store(db);
+      try {
+        require('../bridge/tools.cjs').invoke(s, 'updatePack', {
+          ...staged, writeScope: '桥梁光照源码和既有测试', readOnlyScope: '正式页、预览和取景证据',
+        });
+        await label('桥梁光照源码和既有测试').waitFor({ timeout: 6500 });
+        assert.equal(await label('待主管确认范围').count(), 0);
+        assert.equal(await dialog.locator('.status').first().innerText(), '待开始');
+        await verifyViewer(p);
+      } finally { s.close(); }
+    } else if (only === 'cover') {
+      await verifyCovers(p, visit);
+    } else if (only === 'tabs') {
+      await verifyProjectTabs(app, p, visit);
+    } else if (only === 'sessions') {
       await verifySessions(p, staged);
     } else if (only === 'sync') {
-      const card = p.locator('.twig .member').filter({ hasText: '青栀' });
+      const card = p.locator('.twig .member').filter({ has: p.getByText('青栀', { exact: true }) });
       const detail = p.getByTestId('member-activity');
       const wait = { timeout: 6500 };
       await card.locator('.s-waiting').waitFor(wait);
@@ -1079,7 +1627,11 @@ async function verifyViews(app, p) {
         // schedules expiry from a real workflow event, without another write.
         s.db.exec(`CREATE TEMP TRIGGER shortExpiry AFTER UPDATE OF note ON memberActivities
           BEGIN UPDATE memberActivities SET expiresAt=strftime('%Y-%m-%dT%H:%M:%fZ','now','+4 seconds')
-          WHERE id=NEW.id; END`);
+          WHERE id=NEW.id; END;
+          CREATE TEMP TRIGGER shortWait AFTER INSERT ON events
+          WHEN json_extract(NEW.waitInfo,'$.kind')='reviewing'
+          BEGIN UPDATE events SET waitInfo=json_set(NEW.waitInfo,'$.expiresAt',
+            (SELECT expiresAt FROM memberActivities WHERE memberId=NEW.memberId)) WHERE id=NEW.id; END`);
         invoke(s, 'updateMember', { actorId, memberId, activity: 'progress', activityId: activity.id, note });
         await detail.getByText(note).waitFor(wait);
         assert.equal(await p.getByText('还没有分配任务').count(), 0);
@@ -1091,9 +1643,36 @@ async function verifyViews(app, p) {
         await detail.waitFor({ state: 'hidden', ...wait });
         assert.equal(await p.locator('.work-sheen').count(), 0);
         await p.getByText('待此成员验收').waitFor();
-        invoke(s, 'updateMember', staged);
+        // A running reviewer may not have started this particular review yet.
+        ownerSession.append('task_started');
         reviewSession.append('task_started');
         await card.locator('.work-bars').waitFor(wait);
+        const reviewLabel = p.locator('.inspector .boxlink .status.s-review');
+        assert.equal(await reviewLabel.innerText(), '待验收');
+        await p.locator('.wait-shortcut').waitFor();
+        invoke(s, 'updateMember', staged);
+        await detail.locator('.boxlink').getByText('验收中', { exact: true }).waitFor(wait);
+        assert.equal(await reviewLabel.innerText(), '验收中');
+        await p.locator('.member .wait-line').getByText('等青栀的验收结论').waitFor();
+        await p.locator('.root-employee .s-working').waitFor(wait);
+        assert.equal(await p.locator('.tree .status.s-waiting').count(), 2);
+        assert.equal(await p.getByText('待此成员验收').count(), 0);
+        await hit('阻塞关系');
+        await p.locator('.waiting-members').getByText('等待中的成员（2）').waitFor(wait);
+        assert.deepEqual(await p.locator('.waiting-members b').allTextContents(), ['阿宁', '小雨']);
+        await verifyWaitCoverage(p);
+        await p.locator('.waiting-members').getByText('等小雨交付').click();
+        assert.equal(await p.locator('.wait-head span').first().innerText(), '等待关系（2） · 每人一项');
+        assert.equal(await p.locator('.wait-path').count(), 2);
+        await p.locator('.wait-inspector').getByText('等青栀的验收结论').waitFor();
+        await p.locator('.wait-inspector .wait-follow').click();
+        await p.locator('.wait-dest[data-state="result"]').getByText('验收中').waitFor();
+        await p.locator('.wait-inspector').getByText('排队用时').waitFor();
+        await p.locator('.wait-inspector').getByText('验收用时').waitFor();
+        if (process.env.AGENTOFFICE_SCREENSHOTS) {
+          await p.mouse.move(5, 5);
+          await p.screenshot({ path: path.join(root, 'work', 'sync-wait.png'), animations: 'disabled' });
+        }
         await hit('成员列表');
         await p.locator('.listrow.hd').getByText('推理强度', { exact: true }).waitFor();
         await p.locator('.listrow').filter({ hasText: '青栀' }).getByText('high', { exact: true }).waitFor();
@@ -1101,6 +1680,7 @@ async function verifyViews(app, p) {
         await hit('架构图');
         await p.getByTitle('返回项目概览').click();
         await p.getByText('正在检查第 1 版').waitFor();
+        ownerSession.append('task_complete');
         invoke(s, 'reviewPack', { actorId, packId, expectedRevision, accept: true });
         await p.locator('.root-employee .s-sleeping').waitFor(wait);
         await card.getByText('工作中', { exact: true }).waitFor(wait);
@@ -1149,14 +1729,29 @@ async function verifyViews(app, p) {
         await card.getByText(resumed, { exact: true }).waitFor({ timeout: 6000 });
         assert.equal(await card.getByTitle(resumed).innerText(), resumed);
         assert.match(await card.innerText(), /任务更新/);
+        await card.getByText('下一步', { exact: true }).waitFor();
+        await card.getByText('生成 Windows 安装包', { exact: true }).waitFor();
+        assert.doesNotMatch(await card.innerText(), /下一阶段|等待本机更新放行/);
         await card.click();
         await p.locator('dialog[open]').getByText('工作记录', { exact: true }).click();
         await p.locator('dialog[open] details').getByText('修复已完成，等待本机更新放行。').waitFor();
+        await p.locator('dialog[open] details').getByText('下一步 · 生成 Windows 安装包').waitFor();
         await p.keyboard.press('Escape');
         const fresh = '已核对安装包版本。';
-        const current = s.call('progressPack', { ...staged, progress: 54, note: fresh });
+        s.call('progressPack', { ...staged, progress: 54, note: fresh });
         await card.getByText(fresh, { exact: true }).waitFor({ timeout: 6000 });
         assert.match(await card.innerText(), /进度更新/);
+        assert.doesNotMatch(await card.innerText(), /下一步|生成 Windows 安装包/);
+        await card.getByText('下一阶段', { exact: true }).waitFor();
+        await card.getByText('高负载验证', { exact: true }).waitFor();
+        const nextAction = '检查断网时能否正常启动';
+        const long = fresh + '安装包内的配置文件、资源清单和版本号均与发布记录相符。';
+        const current = s.call('progressPack', { ...staged, progress: 54, note: long, nextAction });
+        await card.getByText(nextAction, { exact: true }).waitFor({ timeout: 6000 });
+        assert.equal(await card.getByTitle(long).innerText(), fresh);
+        assert.doesNotMatch(await card.innerText(), /下一阶段/);
+        if (process.env.AGENTOFFICE_SCREENSHOTS)
+          await card.screenshot({ path: path.join(root, 'work', 'next-action.png') });
         await visit('任务');
         await p.locator('.task').click();
         const summary = '安装包已生成。正在验证离线启动。';
@@ -1171,6 +1766,7 @@ async function verifyViews(app, p) {
         await brief.waitFor();
         const full = '构建完成，已进入高负载验证 · ' + note;
         assert.equal(await brief.getAttribute('title'), full);
+        assert.doesNotMatch(await card.innerText(), /检查断网/);
         if (process.env.AGENTOFFICE_SCREENSHOTS)
           await card.screenshot({ path: path.join(root, 'work', 'brief.png') });
         await card.click();
@@ -1182,8 +1778,9 @@ async function verifyViews(app, p) {
         await card.getByTitle(single).waitFor({ timeout: 6000 });
         assert.equal(await card.getByTitle(single).innerText(), '已核对离线启动时的各项配置和资源文件…');
         const short = '离线启动正常。';
-        const verified = s.call('progressPack', { ...staged, progress: 90, note: short });
+        const verified = s.call('progressPack', { ...staged, progress: 90, note: short + '下一步：复核恢复流程' });
         await card.getByText(short, { exact: true }).waitFor({ timeout: 6000 });
+        await card.getByText('复核恢复流程', { exact: true }).waitFor();
         const legacy = '已完成安装文件及各项配置的逐项核对并检查网络中断时的启动流程与恢复方式';
         s.call('progressPack', {
           ...staged, progress: 95, note: legacy, nextPhase: 'report', expectedUpdatedAt: verified.updatedAt,
@@ -1192,6 +1789,7 @@ async function verifyViews(app, p) {
         const fallback = card.getByText(stage, { exact: true });
         await fallback.waitFor({ timeout: 6000 });
         assert.equal(await fallback.getAttribute('title'), stage + ' · ' + legacy);
+        assert.doesNotMatch(await card.innerText(), /下一步|下一阶段|复核恢复流程/);
       } finally { s.close(); }
     } else if (only === 'resources') {
       await visit('项目信息');
@@ -1248,7 +1846,7 @@ async function verifyViews(app, p) {
       const packId = task.id;
       const note = s.call('saveContext', { projectId, title: '开发规范', content: '首版规范' });
       s.call('report', { fromId: pr.leadId, text: '第一份汇报' });
-      await p.locator('.project-name').getByText('本机验收测试').waitFor({ timeout: 6000 });
+      await p.getByRole('tab', { name: '本机验收测试' }).waitFor({ timeout: 6000 });
       await p.locator('.project-tile').getByText('本机验收测试').click({ timeout: 6000 });
       await p.getByText('成员丙', { exact: true }).first().waitFor();
       await verifyBoundary(p);

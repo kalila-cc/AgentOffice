@@ -1,9 +1,10 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, protocol } = require('electron');
 const path = require('node:path'),
   fs = require('node:fs');
 const { Store, defaultDbPath } = require('./core/store.cjs');
 const { createSessionObserver } = require('./core/session-observer.cjs');
+const notifications = require('./core/notifications.cjs');
 const hw = require('./core/capacity.cjs');
 const { pathToFileURL } = require('node:url');
 const populate = require('./demo.cjs');
@@ -60,9 +61,44 @@ function reader() {
   }
 }
 if (process.env.AGENTOFFICE_DB) app.setPath('userData', path.join(base, 'electron-state'));
+if (process.platform === 'win32') {
+  app.setAppUserModelId('AgentOffice.Desktop');
+  app.setToastActivatorCLSID('80561ec0-bbdb-4cc0-9fb4-a967414d6bd9');
+}
 const notify = (event) => {
   if (win && !win.isDestroyed()) win.webContents.send('changed', event);
 };
+const notices = new Set();
+function showCompletion({ projectId, id, projectName, ownerName }) {
+  // Keep the report itself out of the lock screen and notification history.
+  const notice = notifications.createNotification({
+    title: projectName + ' · 任务已完成',
+    body: ownerName + ' 已提交完成汇报，点击查看。',
+    icon: path.join(__dirname, 'icon.png'),
+  });
+  if (!notice) return;
+  const release = () => notices.delete(notice);
+  notice.once('click', () => {
+    release();
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    notify({ type: 'openReport', projectId, reportId: id });
+  });
+  notice.once('close', release);
+  notice.once('failed', () => {
+    release();
+    console.warn('系统通知发送失败，完成汇报仍可在收件箱查看。');
+  });
+  notices.add(notice);
+  try {
+    notice.show();
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
 function demo() {
   if (example) return example;
   example = new Store(':memory:');
@@ -128,16 +164,39 @@ async function handle(action, arg) {
   throw new Error('桌面端仅支持查看');
 }
 async function main() {
+  // Electron registers the portable build's Start Menu shortcut asynchronously
+  // on first use. Prepare it before the first report, never from a test copy.
+  if (process.platform === 'win32' && app.isPackaged && !process.env.AGENTOFFICE_DB) {
+    try {
+      require('electron').Notification.isSupported();
+    } catch {
+      console.warn('暂时无法初始化系统通知。');
+    }
+  }
+  // Only resolve immutable project/revision pairs. No file path enters this protocol.
+  protocol.handle('agentoffice-cover', (request) => {
+    const match = /^agentoffice-cover:\/\/local\/([a-f0-9-]{36})\/([a-f0-9]{24})$/.exec(request.url);
+    const row = request.method === 'GET' && match && reader()?.coverImage(match[1], match[2]);
+    if (!row || !['image/png', 'image/jpeg', 'image/webp'].includes(row.mimeType))
+      return new Response(null, { status: 404 });
+    return new Response(row.image, {
+      headers: { 'Content-Type': row.mimeType, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' },
+    });
+  });
   hw.detectHardware();
   hw.probeGPU();
-  let last, lastContent;
+  let last, lastContent, completions;
+  try {
+    completions = notifications.completionFeed(reader()?.db);
+  } catch {
+    // The first MCP client may still be initializing the database.
+  }
   // Local SQLite version check only. No network calls and no model polling.
   watcher = setInterval(() => {
     try {
       reader();
       const next = version?.get().data_version;
       if (next !== last) {
-        last = next;
         // Sampling advances SQLite's data_version too. Reload project views
         // only for workflow events or changes to the admission log.
         const content = db?.db.prepare("SELECT 1 FROM sqlite_master WHERE name='officePressure'").get()
@@ -152,8 +211,19 @@ async function main() {
               .get()
           : next;
         const stamp = JSON.stringify(content);
-        if (lastContent !== stamp) notify();
+        if (lastContent !== stamp) {
+          notify();
+          completions ??= notifications.completionFeed(db.db);
+          for (const report of completions(db.db)) {
+            try {
+              showCompletion(report);
+            } catch {
+              console.warn('系统通知不可用，完成汇报仍可在收件箱查看。');
+            }
+          }
+        }
         lastContent = stamp;
+        last = next;
       }
       hw.readCPU();
     } catch {}
