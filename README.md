@@ -45,7 +45,7 @@
 
 在 [GitHub Releases](https://github.com/kalila-cc/AgentOffice/releases/latest) 的 **Assets** 下下载文件名以 `-windows-x64.zip` 结尾的压缩包。完整解压后运行文件夹中的 `AgentOffice.exe`。标注为 `Source code` 的压缩包只包含源码。
 
-如需核对文件完整性，可在 PowerShell 中运行 `Get-FileHash .\AgentOffice-v1.0.0-windows-x64.zip -Algorithm SHA256`，将文件名换成实际下载的版本，与同一发布页的 `.sha256` 文件对照。
+如需核对文件完整性，可在 PowerShell 中运行 `Get-FileHash .\AgentOffice-v1.0.1-windows-x64.zip -Algorithm SHA256`，将文件名换成实际下载的版本，与同一发布页的 `.sha256` 文件对照。
 
 直接运行桌面程序无需单独安装 Node.js。通过 MCP 或命令行读写项目时，需要系统中的 Node.js。支持 **22.x（至少 22.16.0）或 24 及以上版本**，可沿用已安装的兼容版本。
 
