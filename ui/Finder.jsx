@@ -12,7 +12,7 @@ export default function Finder({ dismiss }) {
     name,
     Icon,
     group: '导航',
-    aliases: { packs: '工作包', projects: '项目大厅', settings: '重活 高负载 并发 推理强度', bridge: 'MCP' }[id],
+    aliases: { packs: '工作包', projects: '项目大厅', org: '推理强度', settings: '重活 高负载 并发', bridge: 'MCP' }[id],
     run: () => nav(id),
   }));
   const results = q

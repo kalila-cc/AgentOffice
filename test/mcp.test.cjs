@@ -61,6 +61,10 @@ test('stdio 协议协商、错误恢复、通知不写入、发现工具无需�
     const tools = responses[4].result.tools;
     assert.match(responses[2].result.instructions, /guide/);
     assert.match(responses[2].result.instructions, /质量组.*架构组/);
+    assert.match(responses[2].result.instructions, /新增职能优先独立建组.*后续新增成员.*不重复确认/);
+    assert.match(tools.find((t) => t.name === 'updateDepartment').description, /原部门更名.*createDepartment/);
+    assert.match(tools.find((t) => t.name === 'createDepartment').description, /职责一致.*独立性.*复用/);
+    assert.match(tools.find((t) => t.name === 'createMember').description, /授权范围内.*不重复确认/);
     for (const name of ['createProject', 'updateProject'])
       assert.equal(tools.find((t) => t.name === name).inputSchema.properties.hasDevelopment.type, 'boolean');
     for (const name of ['createDepartment', 'updateDepartment'])
@@ -152,6 +156,7 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
   assert.ok(fields.activityId && fields.note && fields.packId && fields.expectedRevision);
   const progress = discovery.tools.find((tool) => tool.name === 'progressPack').inputSchema.properties;
   for (const field of [fields.note, progress.note]) assert.match(field.description, /1–2 句.*32 字/);
+  assert.match(progress.note.description, /nextPhase.*只写已完成的事.*等待放行/);
   const report = discovery.tools.find((tool) => tool.name === 'report');
   assert.match(report.inputSchema.properties.text.description, /1–2 句.*60 字.*结果.*影响/);
   assert.equal(spec.annotations.readOnlyHint, true);
@@ -169,17 +174,28 @@ test('guide 只读返回目录、单章或全文，CLI 与 MCP 均不打开数�
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     assert.deepEqual({ topic, title }, directory.topics[i]);
     if (['workflow', 'worker', 'review', 'workload'].includes(topic)) assert.match(content, /1–2 句.*32 字/);
+    if (['workflow', 'worker', 'workload'].includes(topic)) assert.match(content, /只写已完成的事.*等待放行/);
     if (['workflow', 'reporting'].includes(topic)) assert.match(content, /1–2 句.*60 字/);
     if (['project', 'department', 'review'].includes(topic)) {
       assert.match(content, /一线成员/);
       assert.match(content, /不直接改工程|不可亲自修|不代修/);
       assert.doesNotMatch(content, /主管兼任|可自己执行|退回主管，/);
     }
-    if (topic === 'project') assert.match(content, /engineering.*质量组和架构组/);
+    if (['project', 'department'].includes(topic)) assert.match(content, /新增职能优先独立建组/);
+    if (topic === 'project') {
+      assert.match(content, /engineering.*质量组和架构组/);
+      assert.match(content, /createDepartment.*保留原部门.*独立美术走查/);
+      assert.match(content, /后续新增成员.*不重复确认/);
+    }
     if (['project', 'department', 'sessions'].includes(topic)) {
       for (const term of ['xhigh', 'thinking', 'medium', '质量组和架构组']) assert.ok(content.includes(term), term);
     }
-    if (topic === 'sessions') assert.match(content, /create_thread.*send_message_to_thread/);
+    if (topic === 'sessions') {
+      assert.match(content, /create_thread.*send_message_to_thread/);
+      assert.match(content, /后续新增成员.*新部门和原部门.*不重复确认/);
+      assert.match(content, /只指定了某批次.*不能扩大授权/);
+      assert.match(content, /收窄或撤销范围时按最新要求/);
+    }
     if (topic === 'status') assert.match(content, /delegation\.checkEffort/);
     if (topic === 'workflow' || topic === 'review') {
       for (const word of ['updateMember', 'activityId', 'expectedRevision', 'reviewPack', 'pause', '60 分钟'])

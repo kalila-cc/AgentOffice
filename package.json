@@ -1,6 +1,6 @@
 {
   "name": "agentoffice",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "面向 Codex 的本地协作台",
   "main": "main.cjs",
   "scripts": {

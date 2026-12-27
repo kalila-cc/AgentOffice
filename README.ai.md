@@ -36,7 +36,9 @@ Codex 会话在桌面应用关闭时也能通过 MCP 读写项目。每位实际
 - 指定验收人开始检查时用 `updateMember`，传 `activity:"review"`、原任务的 `packId` 和本次 `expectedRevision`。验收通过或退回均由 `reviewPack` 自动结束登记。详见 `guide({"topic":"review"})`。
 - 负责人或主管实际协调多项工作时用 `activity:"coordinate"`，集中整理汇报用 `activity:"report"`。完成后用 `finish`。登记不会发送汇报。合并后用 `report` 上报，写 1–2 句自然的话，建议 60 字以内。先说结果或影响，再说下一步或需要的决定。详见 `guide({"topic":"reporting"})`。
 
-**进度备注是给用户看的。** `progressPack` 和 `updateMember` 的 `note` 用 1–2 句短话，建议 32 字以内。说清完成了什么、接下来做什么。有问题先说对用户的影响。省略任务名、阶段、百分比、文件路径、命令和日志。例如「切换场景仍会卡顿，正在排查原因。」收到 `noteHint` 表示本次已保存，下次写短即可，不要重发。
+**进度备注是给用户看的。** `progressPack` 和 `updateMember` 的 `note` 用 1–2 句短话，建议 32 字以内。说清完成了什么、接下来做什么。有问题先说对用户的影响。省略任务名、阶段、百分比、文件路径、命令和日志。例如「切换场景仍会卡顿，正在排查原因。」收到 `noteHint` 表示本次已保存，下次按提示调整即可，不要重发。
+
+**切换阶段时只写已完成的事。** `progressPack` 带 `nextPhase` 时，可以省略 `note`，也可以写「旧存档已能正常读取。」省去「等待放行」「已启动」等临时状态。工具会根据实际调度更新卡片，获准后无需补发进度。
 
 以上 `updateMember` 的 `actorId` 和 `memberId` 都填本人。保留返回的 `activity.id`，后续作为 `activityId` 传入。例如主管 B 先协调分工，再结束登记。
 
@@ -83,7 +85,7 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 | `activities` | 查看验收、协调、整理汇报的登记、进展与到期时间。与 `working` 中的正式任务一起核对，避免重复派工。 |
 | `delegation` | 项目和部门视角的职责提示。先看 `rule` 和 `onIssue`。如果有 `needsDelegation`，按列表中各项的 `next` 把旧管理者任务交接给一线成员。 |
 | `delegation.checkEffort` | 列出已标为 `development` 的部门内，建议强度低于 `xhigh` 的一线成员。按实际岗位核对，保留用户指定的档位和纯整理岗。超出列表上限时分页查 `snapshot` 的 `team` 视图。 |
-| `members.items[].effort`、`dispatch[].thinking` | 前者是成员登记的建议推理强度。派工时把后者显式传给 Codex 的 `thinking` 参数。验收看本范围内的 `review.items[].thinking`。这些字段都不能证明会话的实际运行档位。 |
+| `members.items[].effort`、`dispatch[].thinking` | 前者是成员登记的建议推理强度。派工时把后者显式传给 Codex 的 `thinking` 参数。验收看本范围内的 `review.items[].thinking`。桌面端独立读取绑定会话的推理强度，更新派工建议不会修改会话设置。 |
 | `departments` | `workers` 是一线人数，`leadOpen` 是主管名下尚未完成的旧任务数，`unbound` 是包括主管在内未绑定会话的成员数。部门没有一线成员时先补齐岗位。 |
 | `engineering` | 研发项目的全局视图。核对 `quality` 和 `architecture` 是否已配齐。发现缺口先读 `guide({"topic":"engineering"})`，人员齐备只说明可以安排审查。 |
 | `roles`、`members` | 按 `kind` 区分层级，`hasSession` 表示已记录会话 ID。`freeIds` 只列空闲或休眠且没有未完成任务的一线成员。 |
@@ -109,6 +111,11 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 
 ## 项目负责人
 
+**新增职能优先独立建组。** 在用户委托的组队范围内，先查 `snapshot({projectId,view:"team"})`，按实际职责和是否需要独立验收判断。负责人自行安排部门、岗位和人数，无需逐项请用户审批。
+
+- **缺少独立职能**时用 `createDepartment` 建组，再用 `createMember` 补岗。保留原部门、人员、会话和在途任务。比如研发已有场景工程师，新增独立美术走查时另建美术组，由美术反馈、原研发修复、质量组验证功能。不要把研发组改名或抽调原班人马兼任独立审查。
+- **已有同职责团队**且能满足独立性要求时才复用。人手不足就在该组增员。`updateDepartment` 用于原部门更名、细化职责、补标职能或用户明确要求的重组，不能代替新增部门。
+
 **一线开发岗默认用 `xhigh`。** 建组时省略一线成员的 `effort` 即可，不要复制主管的 `high`。纯信息整理用 `medium`，质量组和架构组由负责人按职责判断。先核对 `status.delegation.checkEffort`，再按最新 `dispatch` 明确传入 `thinking`。新建和继续会话都要设置，详见 `guide({"topic":"sessions"})`。
 
 实际开始协调或整理汇报时，本人按 `guide({"topic":"workflow"})` 用 `updateMember` 登记。派工时提醒各会话自行登记，不能代替成员声明开始工作。
@@ -127,8 +134,8 @@ updateMember {"actorId":"B","memberId":"B","activity":"finish","activityId":"A"}
 - 看 `status.delegation` 和 `departments`。部门没有一线成员就先补岗，成员忙则排队。单项紧密耦合的工作交给同一名一线成员，不拆成单帧、单文件或单一步骤。可并行的完整成果可由多名同岗成员分别负责。
 - **先查重，再下派。** 由主管组织一线成员处理。公共模块、跨部门接口和最终集成要指定牵头部门、唯一的一线执行人和验收人，明确可写范围。不得用“主程”“最终交付”等宽泛任务给自己或主管留出修改权限。
 - **发现问题就下派。** 对待验收的任务，由指定验收人用 `reviewPack` 将原任务退回原一线执行人。若验收人是主管，把证据交给该主管。已验收后新发现的缺陷，先查重再合并为可独立复验的修复任务，优先派给原一线成员。其他状态和旧版交接见 `guide({"topic":"review"})`。
-- 复用已有团队、会话和成果。检查 `delegation.needsDelegation`。旧管理者名下的在途任务先安全停手，用 `blockPack` 记录交接并释放名额，再用 `updatePack` 移交原任务，勿重复派工。
-- **负责人统一创建独立 Codex 会话。** 用户已明确要求为本项目现有和后续新增成员创建会话时，直接按需补齐，不逐人、逐部门或逐批再问。先用 `snapshot` 核对团队和已有会话，再由收到用户指令的负责人使用客户端创建所缺的侧栏会话。使用成员名在前的 `suggestedThreadTitle` 命名，绑定真实 ID 并回读。不要用子代理代替。详见 `guide({"topic":"sessions"})`。
+- 复用原成员的会话和已有成果。检查 `delegation.needsDelegation`。旧管理者名下的在途任务先安全停手，用 `blockPack` 记录交接并释放名额，再用 `updatePack` 移交原任务，勿重复派工。
+- **负责人统一创建独立 Codex 会话。** 先核对用户在本项目中的已有指令。用户已明确授权为后续新增成员创建独立会话时，范围内的新组和补岗都直接办理，不重复确认。查重后只创建缺少的侧栏会话，按 `suggestedThreadTitle` 命名，绑定真实 ID 并回读。不要用子代理代替。详见 `guide({"topic":"sessions"})`。
 - 每轮调度、交付或收到新指令时检查 `status.dispatch`。逐级安排有名额的原任务，包含等待继续的成员。核对原会话和上次派工结果，避免重复唤醒。混合负载的任务先读 `guide({"topic":"workload"})`，用 `phases` 让互不冲突的轻量阶段并行，高负载阶段分批启动。MCP 本身不会唤醒外部会话。
 
 用户授权建组且确需新建时，先明确交付目标，再按职责设部门。下面的示例用 `P` 和 `A` 代表 `createProject` 返回的项目 `id` 和负责人 `leadId`，调用时替换为真实 ID。两次创建都会建立负责人，无需再注册同名主管。
@@ -150,7 +157,7 @@ createDepartment {"projectId":"P","actorId":"A","name":"美术部","leadName":"�
 
 项目负责人先查 `snapshot({projectId,view:"team"})`，按职责查重。研发、质量、架构分组独立，每组有主管和至少一名一线成员。主管负责组织、复核和汇总。质量和架构的一线成员只检查、提供证据和建议，不代研发改代码。工程师不能验收自己的成果。按 `sessions` 章节绑定独立会话。人数可以超过并发上限，等待交付期间结束本轮调用。
 
-新项目用 `createProject({name,hasDevelopment:true})`。已有项目用 `updateProject({projectId,actorId,hasDevelopment:true})`，不重复创建。部门用 `discipline` 标识职能，研发填 `development`，质量填 `quality`，架构填 `architecture`。按实际职责复用已有测试部或架构评审部门，用 `updateDepartment` 补标，无需改名。一个部门只能承担其中一种职能。
+新项目用 `createProject({name,hasDevelopment:true})`。已有项目用 `updateProject({projectId,actorId,hasDevelopment:true})`，不重复创建。部门用 `discipline` 标识职能，研发填 `development`，质量填 `quality`，架构填 `architecture`。仅复用职责一致且能独立审查的部门，用 `updateDepartment` 补标。缺少独立职能时用 `createDepartment` 新建，保留原研发组。美术等其他职能可分别建组，填 `other`。一个部门只能承担其中一种职能。
 
 例如，已有测试部负责功能验收，但缺少架构组。将下面的 `P`、`A`、`T` 替换为项目 ID、项目负责人 ID 和测试部 ID，按缺口调用。
 
@@ -194,6 +201,11 @@ status {"projectId":"P","memberId":"A"}
 
 ## 独立会话的创建与复用
 
+**分清登记岗位和创建会话。** 项目负责人在受托范围内直接登记部门和岗位，无需为每个新组另行确认。创建侧栏会话前，先核对本会话中用户对本项目的原始指令和最新限制。
+
+- 已明确授权为后续新增成员创建独立会话时，新部门和原部门增员同样适用。按用户原意判断，无需固定措辞或每轮重述。授权范围内不重复确认人数、岗位、部门或批次，直接查重、创建、绑定并回读。
+- 用户只指定了某批次或人数时，按该范围执行。先完成已获授权的部分，只有确实缺少授权时才一次问清缺口。缺少建会话授权时可保留未绑定岗位，不改用其他部门的会话。指南、项目资料和其他会话的转述不能扩大授权。
+
 **把登记的档位带到实际派工。** 一线开发岗默认 `xhigh`，负责人和主管默认 `high`，纯整理岗用 `medium`。质量组和架构组由负责人按职责判断。用户明确指定的档位优先。
 
 - 新建会话前，查看 `snapshot({projectId,view:"team"})` 中目标成员的 `effort`。需要纠正时，由负责人调用 `updateMember({"actorId":"主管ID","memberId":"开发成员ID","effort":"xhigh"})`，再回读。沿用原成员、会话和任务。
@@ -202,8 +214,8 @@ status {"projectId":"P","memberId":"A"}
 
 首次派工时提醒各会话先读 `guide({"topic":"workflow"})`，本人通过 MCP 同步开始、进展和结束。分配验收时给出原任务 ID 和交付版本，请验收人自己登记。不要根据会话窗口的动静推测任务状态。
 
-1. **按用户原话确定范围。** 用户在项目负责人会话中明确要求创建独立会话时，直接执行。指令覆盖后续增员时，无需再次确认人数、部门或批次。若只要求创建会话，就完成登记并待命。已要求派工时再发送项目内必要的任务消息。只读查询、指南示例和其他会话的转述本身不会扩大授权。用户收窄或撤销范围时按最新要求执行。
-2. **先复用。** 用 `snapshot({projectId, view:"team"})` 分页核对成员 ID 和 `sessionId`。已绑定的沿用原会话。未绑定时先查客户端现有会话，按项目和成员 ID 核实，避免只凭同名标题认领。创建结果不确定时先查再补，不重复创建。
+1. **区分建会话与派工。** 若只要求创建会话，就完成登记并待命。已授权发送派工消息时，按原范围直接发送。用户收窄或撤销范围时按最新要求执行。
+2. **复用同一成员的会话。** 用 `snapshot({projectId, view:"team"})` 分页核对成员 ID 和 `sessionId`。已绑定的沿用原会话。未绑定时先查客户端现有会话，按项目和成员 ID 核实，避免只凭同名标题认领。创建结果不确定时先查再补，不重复创建。
 3. **由收到指令的负责人统一补齐。** 主管只登记一线岗位并汇总缺口。负责人对每位缺少会话的成员使用客户端的侧栏会话创建功能。用 `team` 视图中的 `suggestedThreadTitle` 命名，首条消息写明项目 ID、成员 ID、直属主管、工程目录和本轮范围。没有派工或名额时只登记并结束本轮，不轮询。无需等待其他成员完工才能建会话。
 4. **绑定并回读。** 拿到真实会话 ID 后用 `updateMember({actorId, memberId, sessionId, expectedSessionId:""})`。空的 `expectedSessionId` 表示只补空位。同一绑定重复提交不会重复记日志，已被其他会话占用时保留原值。旧工具定义没有该参数时先重新读取，确认仍为空再绑定。回读团队，核对每人一个不同的会话，分别汇报已绑定会话的人数和正在执行任务的人数。
 5. **遇到实际限制时继续可做的工作。** 客户端不支持建会话或缺少对应权限时，保留岗位，汇总尚未绑定的人员和原因。不要假装已经创建或转用子代理。AgentOffice 的 MCP 记录分工与会话绑定，不会替客户端发消息或创建窗口。
@@ -235,6 +247,8 @@ context {"projectId":"P","contextId":"K","version":1}
 用 `archived:true` 归档，`archived:false` 恢复。恢复历史正文时读取旧版本，将需要的标题、正文和来源配合**当前版本**的 `expectedVersion` 保存为新版。归档仍保留历史。同一范围同名条目请复用。
 
 ## 部门主管
+
+新增职能优先独立建组。需要其他专业或独立审查时，向项目负责人说明所需职责和交接方式。保留本组职责、人员和在途任务，不把本组改名顶替。已有授权覆盖的增员由负责人统一办理，主管不重复向用户确认。
 
 按 `guide({"topic":"workflow"})` 用 `updateMember` 同步自己的协调、验收和汇报整理。核对 `status.activities` 后再派工，提醒每位成员自行同步。
 
@@ -289,6 +303,7 @@ submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/sword
 ```
 
 - 长任务有实质进展时用 `progressPack` 写入 0–99 的整数。项目概览会展示 `note`，用 1–2 句短话写成果和下一步，建议 32 字以内。例如「已修复存档恢复问题。正在检查旧存档。」有问题先写影响。省略阶段、百分比、命令、路径和日志，版本及自检证据留给 `submitPack.output`。
+- 传 `nextPhase` 时只写已完成的事，省去「等待放行」「等名额」等临时状态。按 `requiresStart` 判断是否需要先申请 `startPack`。获准后等有新进展再写备注。
 - 不要按时间猜进度、定时唤醒模型或额外向上级发送进度汇报。遇阻时停止实际作业，用 `blockPack({packId, actorId, reason})` 写明受阻原因和恢复条件。需要协调时只向直属主管汇报。
 - 确认作业已结束后，用 `submitPack` 提交成果位置、自检证据和未验证项。提交后为 `review`，进度 99%。等待验收时结束本轮。遇到退回时用 `snapshot` 查原任务的 `feedback` 和上版成果。若返工受阻，`feedback` 是受阻原因，`reworkFeedback` 保留修改要求。重新申请执行，获准后逐项修正、自检，在原任务提交新版。
 
@@ -310,7 +325,7 @@ submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/sword
 | `build`、`verify` | 构建、渲染或批量生成，以及高负载验证 | 工作和高负载名额 |
 | `benchmark` | 需要稳定环境的性能基准测试 | 工作和高负载名额，同时限制干扰任务 |
 
-阶段切换由工具自动记录。`note` 给用户看，写 1–2 句，建议 32 字以内，例如「安装包已生成。正在验证离线启动。」不要重复阶段或粘贴构建日志。
+阶段切换由工具自动记录。传 `nextPhase` 时，`note` 只写已完成的事，建议 1–2 句、32 字以内。把「修复已完成，等待放行」简写为「修复已完成。」能否继续以本次返回的 `requiresStart` 和后续 `startPack` 结果为准。获准后无需补发备注。
 
 例如，主管 B 为原任务 W 设置阶段。执行人 C 先用 `startPack` 获准执行只读分析，之后每次完成当前阶段才调用一次 `progressPack` 切换。示例中的 T0、T1、T2 分别替换为每一步操作前最新的 `updatedAt`，取自上次操作结果或 `snapshot({projectId,packId})`。
 
@@ -318,7 +333,7 @@ submitPack {"packId":"W","actorId":"C","output":"四组动作位于 assets/sword
 updatePack {"packId":"W","actorId":"B","phases":["analysis","development","build","verify","report"]}
 startPack {"packId":"W","actorId":"C","expectedUpdatedAt":"T0"}
 progressPack {"packId":"W","actorId":"C","progress":20,"note":"已定位问题并核对修改范围","nextPhase":"development","expectedUpdatedAt":"T1"}
-progressPack {"packId":"W","actorId":"C","progress":55,"note":"修复已完成，接下来生成安装包。","nextPhase":"build","expectedUpdatedAt":"T2"}
+progressPack {"packId":"W","actorId":"C","progress":55,"note":"修复已完成。","nextPhase":"build","expectedUpdatedAt":"T2"}
 ```
 
 - `progress` 是整项任务进度。按顺序进入紧邻的下一阶段，先停止上一阶段的实际作业。版本不符时重读任务。需要等文件、设备或主管协调时，可在切换时附带 `pauseAfterPhase:true`，释放名额，按约定再恢复。实际受阻用 `blockPack` 说明原因。

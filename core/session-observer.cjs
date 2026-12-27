@@ -1,6 +1,6 @@
 'use strict';
 
-// Desktop only. Observe the last recorded turn, never the contents of a task or a model reply.
+// Desktop only. Observe thread settings and turn events, never task or reply content.
 // Codex's on-disk format is not a stable API. An unreadable source is not an idle session.
 const { DatabaseSync } = require('node:sqlite');
 const { createHash } = require('node:crypto');
@@ -17,6 +17,7 @@ const deepPage = 1024 * 1024;
 const quantum = 4 * 1024 * 1024;
 const prefixSize = 384;
 const unknown = Object.freeze({ state: 'unknown' });
+const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 
 // Only accept the top-level Codex event envelope. Never search arbitrary JSON strings
 // for keywords: a user message or tool result may itself contain a complete event.
@@ -156,8 +157,12 @@ async function lookup(home, ids) {
   if (!index) return [];
   const db = new DatabaseSync(path.join(home, index.name), { readOnly: true });
   try {
-    const query = db.prepare('SELECT rollout_path FROM threads WHERE id=? AND archived=0');
-    return ids.map((id) => [id, query.get(id)?.rollout_path]);
+    // Older Codex indexes lack reasoning_effort. Only select supported metadata.
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map((column) => column.name));
+    const fields = ['rollout_path', 'reasoning_effort'].filter((name) => columns.has(name));
+    if (!fields.length) return [];
+    const query = db.prepare('SELECT ' + fields.join(',') + ' FROM threads WHERE id=? AND archived=0');
+    return ids.map((id) => [id, query.get(id)]);
   } finally {
     db.close();
   }
@@ -180,14 +185,15 @@ function createSessionObserver(home = process.env.CODEX_HOME || path.join(os.hom
     let rows, realRoot, scratch;
     try {
       rows = await lookup(home, ids);
-      realRoot = await fs.realpath(root);
+      realRoot = await fs.realpath(root).catch(() => null);
     } catch {
       // A transient SQLite lock must not discard the starts of long turns.
       for (const id of ids) if (previous.has(id)) next.set(id, previous.get(id));
       return result;
     }
-    for (const [id, raw] of rows) {
-      if (!raw) continue;
+    for (const [id, row] of rows) {
+      const raw = row?.rollout_path;
+      if (!realRoot || !raw) continue;
       try {
         const candidate = localPath(raw);
         if (!matches(root, candidate, id)) continue;
@@ -236,6 +242,12 @@ function createSessionObserver(home = process.env.CODEX_HOME || path.join(os.hom
     }
     if (cache === next) resumeId = queue[0]?.id;
     for (const { id } of queue) result[id] = { ...result[id], scanning: true };
+    // A thread setting can change without a new turn or even an available log.
+    // Merge after scanning so cached and partially scanned turns get the same fresh value.
+    for (const [id, row] of rows) {
+      if (efforts.has(row?.reasoning_effort))
+        result[id] = { ...(result[id] || unknown), reasoningEffort: row.reasoning_effort };
+    }
     return result;
   };
 }

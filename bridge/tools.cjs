@@ -6,12 +6,20 @@ const { decisionView } = require('./status.cjs');
 const { guide, topics } = require('./guide.cjs');
 // Pin the implementation to this release. The database itself stays lazy.
 const { Store, disciplines, phases, phaseSummary, activityKinds } = require('../core/store.cjs');
+const departmentRule = '新增职能优先独立建组，使用 createDepartment，保留原组和人员。仅职责一致且符合独立性要求时复用。';
+const sessionRule = '若用户已明确授权为本项目后续新增成员创建独立会话，负责人在授权范围内直接查重、补建、绑定并回读，不重复确认。';
 const instructions =
-  '建组前先读 guide 的 project 章节。含研发的项目必须读 engineering，设 hasDevelopment=true，配齐质量组和架构组，查 status.engineering。质量组接手自检后的功能验收，架构组审查工程设计和资源成本。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。开发岗默认 xhigh，勿沿用主管的 high。创建和继续会话时按成员 effort 显式传 thinking。创建会话用 snapshot 的 team 视图中 suggestedThreadTitle，成员名在前，避免用任务当标题。用户已明确要求建会话时，负责人在指定范围内直接查重、创建、绑定和回读，勿重复询问，详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。各会话主动同步本人的工作，执行用 startPack，验收前用 updateMember 登记 activity=review、packId 和 expectedRevision，协调或整理汇报用 coordinate 或 report。详见 guide 的 workflow 章节。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。混合负载先读 guide 的 workload 章节，用 phases 安排同一任务，执行人用 progressPack 切换，requiresStart=true 时重新申请。纯渲染、转码、批量生成、全量编译等重活标记 workload=heavy。只有 startPack 成功后才能执行任务，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
+  '建组或调整团队前先读 guide 的 project 章节。' + departmentRule +
+  '含研发的项目必须读 engineering，设 hasDevelopment=true，配齐质量组和架构组，查 status.engineering。质量组接手自检后的功能验收，架构组审查工程设计和资源成本。按项目负责人、部门主管、一线成员三级分工。项目负责人和主管只能调度、查阅、运行现有检查、验收和汇报，禁止动手改代码、测试、配置或素材。仅一线成员可执行，集成、公共模块和小修也须下派。按完整成果分工，同岗可多人，人数可超过并发上限。外部协作一人一个独立 Codex 会话，不用子代理代替。开发岗默认 xhigh，勿沿用主管的 high。创建和继续会话时按成员 effort 显式传 thinking。创建会话用 snapshot 的 team 视图中 suggestedThreadTitle，成员名在前，避免用任务当标题。' +
+  sessionRule + '详见 guide 的 sessions 章节。用 list 查项目。决策前用 status 传自己的 memberId，检查 delegation、context、departments 和 dispatch，保存 cursor。用 context 按需读项目规范。只有项目负责人决定发布内容。下次唤醒按原范围用 changes 查增量。用 snapshot 和 packId 查任务。写操作带自己的 actorId。各会话主动同步本人的工作，执行用 startPack，验收前用 updateMember 登记 activity=review、packId 和 expectedRevision，协调或整理汇报用 coordinate 或 report。详见 guide 的 workflow 章节。验收不通过用 reviewPack 退回原执行人，沿用原任务和会话，上级不代修。按可独立验收的成果派工，汇总后只向直属上级汇报。混合负载先读 guide 的 workload 章节，用 phases 安排同一任务，执行人用 progressPack 切换，requiresStart=true 时重新申请。纯渲染、转码、批量生成、全量编译等重活标记 workload=heavy。只有 startPack 成功后才能执行任务，失败就结束本轮等调度，不轮询。MCP 本身不会启动会话。';
 const str = { type: 'string' };
 const id = { type: 'string', minLength: 1, maxLength: 256 };
 const text = { type: 'string', maxLength: 4000 };
 const noteGuide = '给用户看，用 1–2 句短话，建议 32 字以内。只写成果和下一步，有问题先说影响。省略阶段、百分比、命令和日志。';
+const phaseNoteGuide = '传 nextPhase 时只写已完成的事，省去「等待放行」「等名额」等临时状态。工具会自动更新阶段。';
+// Match a status clause, not a description of a problem such as “已修复等待启动过久的问题”.
+const mentionsScheduling = (note) => note.split(/[，,。；;！!\n]/u)
+  .some((part) => /^(?:(?:正在)?(?:等待|等候|等|待).*(?:放行|名额|启动)|已放行)$/u.test(part.trim()));
 const reportGuide = '用 1–2 句自然的话，建议 60 字以内。先说结果或问题的影响，再说下一步或需要谁做什么。省略人员名单、会话绑定、内部字段和日志。';
 const sentences = new Intl.Segmenter('zh-CN', { granularity: 'sentence' });
 const tooLong = (value, limit) =>
@@ -171,16 +179,23 @@ add(
 );
 add(
   'createDepartment',
-  '创建部门和主管，返回 leadId。研发项目须有独立质量组和架构组，分别标记 discipline=quality、architecture，先核对能否复用已有部门。主管不兼任执行。用 createMember 补齐一线成员，允许同岗多人。',
+  '在受托范围内直接登记部门和主管，返回 leadId。' + departmentRule +
+    '研发项目须有独立质量组和架构组，分别标记 discipline=quality、architecture。主管不兼任执行。用 createMember 补齐一线成员，允许同岗多人。登记不会启动会话。',
   { projectId: id, ...lead, ...functionTag },
   ['projectId', 'name'],
   false,
   false,
 );
-add('updateDepartment', '调整部门名称、职责或职能标记。', { departmentId: id, ...person, ...functionTag }, ['departmentId']);
+add(
+  'updateDepartment',
+  '用于原部门更名、细化职责、补标职能或用户明确要求的重组。不要把研发组改名为美术组来承担独立走查。' + departmentRule,
+  { departmentId: id, ...person, ...functionTag },
+  ['departmentId'],
+);
 add(
   'createMember',
-  '为部门添加一线成员，同岗可多人。一人一个独立会话，用真实 sessionId 绑定。开发岗默认 xhigh，纯整理用 medium，质量与架构由负责人判断。创建和继续会话时按 effort 传 thinking。',
+  '为部门添加一线成员，同岗可多人。一人一个独立会话，用真实 sessionId 绑定。' + sessionRule +
+    '开发岗默认 xhigh，纯整理用 medium，质量与架构由负责人判断。创建和继续会话时按 effort 传 thinking。',
   member,
   ['departmentId', 'name', 'role'],
   false,
@@ -226,7 +241,7 @@ add(
   'progressPack',
   '一线执行人记录整个任务的 0–99 进度。项目概览展示 note，用 1–2 句说明进展。完成当前阶段后传 nextPhase 和最新 expectedUpdatedAt 交接。返回 working 才能继续，todo 或 rework 需重新获准 startPack。见 guide 的 workload 章节。',
   { packId: id, progress: int(0, 99),
-    note: { ...text, description: noteGuide + '例如「安装包已生成。正在验证离线启动。」自检证据放在 submitPack.output。' },
+    note: { ...text, description: noteGuide + phaseNoteGuide + '例如「安装包已生成。」自检证据放在 submitPack.output。' },
     nextPhase: phase, expectedUpdatedAt: id,
     pauseAfterPhase: { ...bool, description: '交接后释放名额，等待负责人安排下一阶段。' } },
   ['packId', 'actorId', 'progress'],
@@ -332,7 +347,13 @@ function teamView(raw, selected, args) {
     used.add(label);
     if (visible.has(m.id)) items.push({ ...m, suggestedThreadTitle: label + ' · ' + job + '｜' + project });
   }
-  return { departments: raw.departments, members: { ...members, items } };
+  // Existing clients can cache tool descriptions. Give the planning reminder
+  // once per team lookup, never on individual binding checks or later pages.
+  return {
+    departments: raw.departments,
+    ...(!selected && !args.offset && { staffingHint: departmentRule + sessionRule }),
+    members: { ...members, items },
+  };
 }
 
 function snapshot(db, args) {
@@ -428,8 +449,13 @@ function invoke(db, name, params = {}, source = 'mcp') {
     return { ...result, reportHint: '本次已保存，无需重发。下次汇报请' + reportGuide };
   const { note } = args;
   const savedNote = name === 'progressPack' || (name === 'updateMember' && result.activity?.note === note);
-  if (note && savedNote && tooLong(note, 32))
-    return { ...result, noteHint: '本次已保存，无需重发。下次 note ' + noteGuide };
+  if (note && savedNote) {
+    const handoff = name === 'progressPack' && args.nextPhase;
+    const long = tooLong(note, 32);
+    if (handoff && (long || mentionsScheduling(note)))
+      return { ...result, noteHint: '本次已保存，无需重发。' + phaseNoteGuide + (long ? '建议用 1–2 句，32 字以内。' : '') };
+    if (long) return { ...result, noteHint: '本次已保存，无需重发。下次 note ' + noteGuide };
+  }
   return result;
 }
 // Guide requests and argument validation must work without a project database.

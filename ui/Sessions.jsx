@@ -89,6 +89,14 @@ export function SessionSignal({ member, compact = false }) {
   return <Badge {...signal(sessions, member)} compact={compact} />;
 }
 
+export function SessionEffort({ member }) {
+  const { sessions } = useDesk();
+  const { state, reasoningEffort } = signal(sessions, member);
+  if (state === 'unbound') return <span className="text-muted" title="尚未绑定 Codex 会话">—</span>;
+  if (!reasoningEffort) return <span className="text-muted" title="未读到此会话的推理强度">未知</span>;
+  return <span className="mono" title="当前 Codex 会话的推理强度">{reasoningEffort}</span>;
+}
+
 export function SessionDetail({ member }) {
   const { sessions } = useDesk();
   const { state, at } = signal(sessions, member);

@@ -50,7 +50,6 @@ export const labels = {
   bridge: ['接入 Codex', PlugsConnected],
   settings: ['项目信息', Info],
 };
-export const effortLabel = { medium: '中等', high: '高', xhigh: '极高' };
 export const phaseNames = {
   analysis: '只读分析', development: '开发', check: '轻量自检', build: '构建',
   verify: '高负载验证', benchmark: '性能基准测试', report: '整理结果',
@@ -246,22 +245,30 @@ export function PanelTitle({ children, action }) {
   );
 }
 const sentences = new Intl.Segmenter('zh-CN', { granularity: 'sentence' });
-function progressPreview(note, p) {
+function latestProgress(p, events) {
+  // Events are newest first, including updates that keep the same percentage.
+  const prefix = '「' + p.title + '」进度 ' + p.progress + '%';
+  const event = events.find((e) => e.packId === p.id && e.memberId === p.assigneeId && e.text.startsWith(prefix));
+  if (!event) return;
+  const note = event.text.slice(prefix.length).replace(/^ · /, '');
   // Only strip an automatic transition matching this task's actual phase plan.
   let text = note;
   let fallback = '';
-  const phases = p?.phases || [];
-  const previous = phases[phases.indexOf(p?.phase) - 1];
+  const phases = p.phases || [];
+  const previous = phases[phases.indexOf(p.phase) - 1];
   if (previous) {
     for (const action of ['已进入', '等待启动']) {
       const transition = phaseNames[previous] + '完成，' + action + phaseNames[p.phase];
       if (note !== transition && !note.startsWith(transition + ' · ')) continue;
+      // A working task has already passed this checkpoint. Use its start time
+      // and leave the pre-start note, including its tooltip, in history only.
+      if (action === '等待启动') return { note: phaseNames[previous] + '已完成，' + phaseNames[p.phase] + '已开始。' };
       text = note.slice(transition.length).replace(/^ · /, '');
       fallback = phaseNames[previous] + '完成，已进入' + phaseNames[p.phase];
       break;
     }
   }
-  return shortExcerpt(text, 32, fallback);
+  return { note, preview: shortExcerpt(text, 32, fallback), createdAt: event.createdAt };
 }
 
 // Show consecutive sentences from the original. Do not rewrite the author's conclusions.
@@ -282,20 +289,15 @@ export function shortExcerpt(text, limit, fallback = '') {
 }
 function LatestUpdate({ p }) {
   const { data, byId } = useDesk();
-  // Events are newest first. When a blocked task resumes, updatedAt changes
-  // but its last reported progress and the original note time stay intact.
-  const prefix = '「' + p.title + '」进度 ' + p.progress + '%';
   const review = p.reviewing && byId[p.reviewerId]?.activity;
-  const event =
-    p.status === 'working' &&
-    data.events.find((e) => e.packId === p.id && e.memberId === p.assigneeId && e.text.startsWith(prefix));
+  const progress = p.status === 'working' && latestProgress(p, data.events);
   let note = '';
   if (p.status === 'blocked' || p.status === 'rework') note = p.feedback;
   if (p.status === 'review') {
     const reviewer = byId[p.reviewerId]?.name || '你';
     note = review ? review.note || '正在检查第 ' + review.revision + ' 版' : '等待' + reviewer + '验收';
   }
-  if (event) note = event.text.slice(prefix.length).replace(/^ · /, '');
+  if (progress) note = progress.note;
   else if (resuming(p)) note = phaseText(p) + ' · 已保留进度 ' + p.progress + '%';
   else if (p.status === 'working' && p.progress === 0) note = '任务已开始，等待首次进度更新';
   return (
@@ -303,12 +305,12 @@ function LatestUpdate({ p }) {
       <span className="flex items-baseline gap-2">
         <span className="truncate">{review ? byId[p.reviewerId]?.name : byId[p.assigneeId]?.name}</span>
         <span className="ml-auto shrink-0">
-          {review ? '验收更新' : event ? '进度更新' : '任务更新'} · {time(review?.updatedAt || event?.createdAt || p.updatedAt)}
+          {review ? '验收更新' : progress?.createdAt ? '进度更新' : '任务更新'} · {time(review?.updatedAt || progress?.createdAt || p.updatedAt)}
         </span>
       </span>
       {note && (
         <span className="line-clamp-2 mt-1.5 leading-relaxed break-words" title={note}>
-          {event || review ? progressPreview(note, event ? p : undefined) : note}
+          {review ? shortExcerpt(note, 32) : progress?.preview || note}
         </span>
       )}
     </span>

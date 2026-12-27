@@ -302,7 +302,7 @@ test('项目汇报只给发送人写法提示，保留原文和紧急等级', (t
   assert.equal(rows[0].toId, null);
 });
 
-test('进度摘要只提醒过长备注，原文、阶段交接和验收登记保持完整', (t) => {
+test('进度摘要提醒过长备注，原文、阶段交接和验收登记保持完整', (t) => {
   const { db, projectId, a, m, n, assign } = team(t);
   const w = assign(m, '恢复存档', { actorId: a.leadId, reviewerId: n.id, phases: ['analysis', 'development'] });
   const args = { packId: w.id, actorId: m.id };
@@ -328,6 +328,29 @@ test('进度摘要只提醒过长备注，原文、阶段交接和验收登记�
   });
   assert.match(review.noteHint, /1–2 句/);
   assert.equal(review.activity.note, '已启动。已登录。正在检查。');
+});
+
+test('只在阶段交接时提醒临时调度用语，原文保留且无需重发', (t) => {
+  const { db, projectId, a, m, assign } = team(t);
+  const w = assign(m, '生成安装包', { actorId: a.leadId, phases: ['development', 'build', 'verify'] });
+  const args = { packId: w.id, actorId: m.id };
+  invoke(db, 'startPack', args);
+  const note = '修复已完成，等待本机更新放行。';
+  const current = invoke(db, 'progressPack', { ...args, progress: 40, note: '正在复现问题，等待启动。' });
+  assert.equal(current.noteHint, undefined);
+  const paused = invoke(db, 'progressPack', {
+    ...args, progress: 55, note, nextPhase: 'build', expectedUpdatedAt: current.updatedAt,
+  });
+  assert.equal(paused.requiresStart, true);
+  assert.match(paused.noteHint, /无需重发.*只写已完成的事/);
+  const events = invoke(db, 'snapshot', { projectId, packId: w.id, view: 'events' }).items;
+  assert.equal(events.filter((e) => e.text.endsWith(note)).length, 1);
+  const started = invoke(db, 'startPack', { ...args, expectedUpdatedAt: paused.updatedAt });
+  const next = invoke(db, 'progressPack', {
+    ...args, progress: 80, note: '已修复等待启动过久的问题。', nextPhase: 'verify', expectedUpdatedAt: started.updatedAt,
+  });
+  assert.equal(next.requiresStart, false);
+  assert.equal(next.noteHint, undefined);
 });
 
 test('分阶段任务保留原任务的进度与验收关系，只有重活阶段按整机名额重新申请', (t) => {
@@ -538,6 +561,31 @@ test('架构组交付里程碑审查报告，验收报告不自动关闭研发�
   assert.equal(status(arch.leadId).progress.accepted, 1);
   assert.equal(status(p.leadId).review.items[0].id, product.id);
   assert.equal(invoke(db, 'snapshot', { projectId, packId: product.id }).status, 'review');
+});
+
+test('团队首页提示独立建组和已授权增员，新增部门保留原岗位、会话及在途任务', (t) => {
+  const { db, p, projectId, b, x, assign, start, write } = team(t);
+  const args = { projectId, actorId: p.leadId };
+  const view = (extra) => invoke(db, 'snapshot', { projectId, view: 'team', ...extra });
+  const task = assign(x, '修复场景渲染');
+  start(task);
+  const before = write('snapshot', { projectId });
+  const { staffingHint } = view({ limit: 1 });
+  assert.match(staffingHint, /新增职能优先独立建组.*createDepartment.*保留原组/);
+  assert.match(staffingHint, /若用户已明确授权.*后续新增成员.*不重复确认/);
+  assert.equal(view({ offset: 1 }).staffingHint, undefined);
+  assert.equal(view({ memberId: x.id }).staffingHint, undefined);
+  assert.deepEqual(write('snapshot', { projectId }), before);
+  const group = invoke(db, 'createDepartment', { ...args, name: '独立音频审查组', discipline: 'other' });
+  const member = invoke(db, 'createMember', { departmentId: group.id, actorId: group.leadId, name: '丙', role: '音频审查' });
+  assert.ok(!member.sessionId);
+  const after = write('snapshot', { projectId });
+  assert.deepEqual(after.departments.find((d) => d.id === b.id), before.departments.find((d) => d.id === b.id));
+  assert.deepEqual(after.members.filter((m) => m.departmentId !== group.id), before.members);
+  assert.deepEqual(after.packs.find((w) => w.id === task.id), before.packs.find((w) => w.id === task.id));
+  const renamed = invoke(db, 'updateDepartment', { departmentId: group.id, actorId: p.leadId, name: '音频审查组' });
+  assert.equal(renamed.id, group.id);
+  assert.equal(renamed.name, '音频审查组');
 });
 
 test('侧栏标题突出姓名，跨页区分同名成员，派工、调度不改变标题或绑定', (t) => {

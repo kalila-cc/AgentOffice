@@ -1,7 +1,7 @@
 import { Panorama } from './Art';
 import { WorkSheen } from './WorkSheen';
 import { GlassOptics, RoleGlass } from './RoleGlass';
-import { SessionSignal, SessionDetail, SessionSummary } from './Sessions';
+import { SessionSignal, SessionDetail, SessionEffort, SessionSummary } from './Sessions';
 import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
 
 import {
@@ -26,7 +26,6 @@ import {
   PanelTitle,
   CopyBtn,
   BoxLink,
-  effortLabel,
   Status,
   groupIcon,
   Progress,
@@ -316,10 +315,12 @@ function Profile({ m }) {
               '你'
             )}
           </dd>
-          <dt>建议推理强度</dt>
-          <dd title="成员登记的派工建议，实际强度以 Codex 本轮设置为准">
-            {effortLabel[m.effort]} <span className="mono text-muted">{m.effort}</span>
-          </dd>
+          {!data.demo && (
+            <>
+              <dt>推理强度</dt>
+              <dd><SessionEffort member={m} /></dd>
+            </>
+          )}
           <dt>会话 ID</dt>
           <dd>
             {m.sessionId ? (
@@ -655,7 +656,7 @@ export default function Org({ views }) {
               <div className="listrow hd">
                 <span>成员</span>
                 <span>部门 / 岗位</span>
-                <span title="派工时建议使用的推理强度">建议强度</span>
+                {!data.demo && <span>推理强度</span>}
                 <span>工作状态</span>
                 {!data.demo && <span>Codex 会话</span>}
               </div>
@@ -693,7 +694,7 @@ export default function Org({ views }) {
                         </span>
                       )}
                     </span>
-                    <span className="mono" title={'建议推理强度 · ' + effortLabel[m.effort]}>{m.effort}</span>
+                    {!data.demo && <SessionEffort member={m} />}
                     <span>
                       <Status memberId={m.id} value={status} activity={m.activity} />
                     </span>

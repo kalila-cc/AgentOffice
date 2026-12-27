@@ -1313,10 +1313,10 @@ dd .icon-btn {
   min-height: 56px;
 }
 .listrow {
-  grid-template-columns: 1fr 1.45fr 0.68fr 80px;
+  grid-template-columns: 1fr 1.75fr 80px;
 }
 .with-sessions .listrow {
-  grid-template-columns: minmax(94px, 1fr) minmax(110px, 1.55fr) 72px 76px 84px;
+  grid-template-columns: minmax(94px, 1fr) minmax(110px, 1.55fr) 88px 76px 84px;
 }
 .packrow {
   grid-template-columns: minmax(170px, 2.3fr) minmax(90px, 0.98fr) minmax(80px, 0.8fr) 80px minmax(85px, 1fr) 86px;
@@ -2277,7 +2277,7 @@ dialog .task-detail {
   }
   .listrow {
     --rule-inset: 11px;
-    grid-template-columns: minmax(90px, 1fr) minmax(110px, 1.3fr) 70px 65px;
+    grid-template-columns: minmax(90px, 1fr) minmax(110px, 1.5fr) 65px;
     padding-inline: 11px;
     gap: 10px;
   }

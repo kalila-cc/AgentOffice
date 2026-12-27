@@ -414,6 +414,12 @@ function Reports() {
     </>
   );
 }
+// Keep dispatch recommendations in the MCP history, out of the viewer.
+function activityText({ text, packId }) {
+  if (packId || !/^(新增|更新)成员「/.test(text)) return text;
+  return text.replace(/ · 建议推理强度 (?:medium|high|xhigh)(?: → (?:medium|high|xhigh))?$/, '');
+}
+
 function Log() {
   const { data, viewTask } = useDesk(),
     [heavy, setHeavy] = useState(false),
@@ -430,7 +436,8 @@ function Log() {
     </div>
   );
   if (heavy) return <HeavyLog key={data.project.id} tabs={tabs} />;
-  const items = data.events.filter((e) => e.text.toLowerCase().includes(s.trim().toLowerCase()));
+  const search = s.trim().toLowerCase();
+  const items = search ? data.events.filter((e) => activityText(e).toLowerCase().includes(search)) : data.events;
   return (
     <>
       <div className="toolbar">
@@ -443,7 +450,7 @@ function Log() {
           <div key={e.id}>
             <span className="subtle">{time(e.createdAt)}</span>
             <span className="trackdot" />
-            <p className="break-words min-w-0 whitespace-pre-wrap">{e.text}</p>
+            <p className="break-words min-w-0 whitespace-pre-wrap">{activityText(e)}</p>
             {e.packId && (
               <button className="textbtn shrink-0 ml-auto" onClick={() => viewTask(e.packId)}>
                 查看

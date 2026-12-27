@@ -86,6 +86,47 @@ test('only bound local session IDs yield lifecycle signals, never prompts, paths
   assert.deepEqual(await observe([d.id], now), { [d.id]: { state: 'running', at: now } });
 });
 
+test('thread effort follows the index without rescanning turns or using stale or unrelated values', async (t) => {
+  const { db, add, observe } = fixture(t);
+  const active = add(event('task_started', now, { reasoning_effort: 'medium' }));
+  const ended = add(event('task_complete'));
+  const ids = [active.id, ended.id];
+  const reads = measureReads(t);
+  const poll = () => observe(ids, now);
+  assert.deepEqual((await poll())[active.id], { state: 'running', at: now });
+  assert.ok(reads() > 0);
+  db.exec('ALTER TABLE threads ADD COLUMN reasoning_effort TEXT');
+  const change = db.prepare('UPDATE threads SET reasoning_effort=? WHERE id=?');
+  change.run('persistent', active.id);
+  change.run('xhigh', ended.id);
+  assert.deepEqual(await poll(), {
+    [active.id]: { state: 'running', at: now, reasoningEffort: 'persistent' },
+    [ended.id]: { state: 'ended', at: now, reasoningEffort: 'xhigh' },
+  });
+  change.run('high', active.id);
+  change.run(null, ended.id);
+  assert.deepEqual(await poll(), {
+    [active.id]: { state: 'running', at: now, reasoningEffort: 'high' },
+    [ended.id]: { state: 'ended', at: now },
+  });
+  change.run('unexpected private data', ended.id);
+  db.prepare('UPDATE threads SET archived=1 WHERE id=?').run(active.id);
+  assert.deepEqual(await poll(), { [ended.id]: { state: 'ended', at: now } });
+  assert.equal(reads(), 0);
+});
+
+test('an indexed effort stays available even if the turn log is missing or still scanning', async (t) => {
+  const { home, db, add } = fixture(t);
+  const { id, file } = add(event('task_started') + compacted(5_000_000) + event('item_completed'));
+  db.exec("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT DEFAULT 'medium'");
+  const observe = createSessionObserver(home, { sliceMs: 0 });
+  const poll = async () => (await observe([id], now))[id];
+  assert.deepEqual(await poll(), { state: 'recent', at: now, scanning: true, reasoningEffort: 'medium' });
+  assert.deepEqual(await poll(), { state: 'running', at: now, reasoningEffort: 'medium' });
+  fs.unlinkSync(file);
+  assert.deepEqual(await poll(), { state: 'unknown', reasoningEffort: 'medium' });
+});
+
 test('a partial write is ignored, then a new turn, interruption and completion take effect in file order', async (t) => {
   const { add, observe } = fixture(t);
   const { id, file } = add(event('task_complete', now - 100));
