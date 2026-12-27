@@ -18,6 +18,7 @@ import ThemeSwitch from './ThemeSwitch';
 import AccentPicker from './AccentPicker';
 import Finder from './Finder';
 import Org, { ProjectPulse } from './Org';
+import { memberWorkStatus, useSessionStates } from './Sessions';
 const Pages = React.lazy(() => import('./Pages'));
 const Modal = React.lazy(() => import('./Modal'));
 const api = window.office.call;
@@ -36,6 +37,7 @@ function App() {
   const current = useRef(localStorage.getItem('office-project') || ''),
     tick = useRef(0),
     timer = useRef();
+  const sessions = useSessionStates(data, page);
   const notify = (text, bad = false) => {
     setToast({ text, bad });
     clearTimeout(timer.current);
@@ -145,6 +147,8 @@ function App() {
   }
   const ctx = {
     data,
+    sessions,
+    memberStatus: (m) => demo ? m.status : memberWorkStatus(m, sessions),
     byId,
     cfg,
     nav,

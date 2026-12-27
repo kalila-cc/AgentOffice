@@ -691,7 +691,7 @@ function TeamOverview() {
           已绑定 {bound} / {data.members.length} 人
         </span>
       </h2>
-      <p>成员状态由各自的 Codex 会话通过 MCP 主动同步。关闭此窗口不会中断协作。</p>
+      <p>「组织架构」只在检测到成员的 Codex 会话运行时显示「工作中」。本轮结束后，未完成的任务保留原进度，成员显示「等待中」。关闭窗口不会中断协作。</p>
     </div>
   );
 }

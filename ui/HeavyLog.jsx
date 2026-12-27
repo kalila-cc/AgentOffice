@@ -40,7 +40,7 @@ function CheckDetails({ check }) {
       </p>
       <div className="heavy-metrics">
         <p>
-          项目工作中　{check.projectActive} / {check.projectMax} 人
+          项目已占名额　{check.projectActive} / {check.projectMax} 人
         </p>
         {l ? (
           <p>

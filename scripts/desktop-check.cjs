@@ -6,7 +6,7 @@ const { values: { only }, positionals } = require('node:util').parseArgs({
   options: { only: { type: 'string' } },
   allowPositionals: true,
 });
-const scopes = ['activity', 'sync', 'zoom', 'org', 'theme', 'controls', 'boundary', 'resources', 'phases'];
+const scopes = ['activity', 'sync', 'sessions', 'zoom', 'org', 'theme', 'controls', 'boundary', 'resources', 'phases'];
 if (positionals.length > 1 || (only !== undefined && !scopes.includes(only))) {
   console.error('Usage: desktop-check.cjs [exe] [--only=' + scopes.join('|') + ']');
   process.exit(1);
@@ -18,6 +18,130 @@ const db = path.join(root, 'work', 'ui-e2e-' + Date.now(), 'office.sqlite');
 const codexHome = path.join(path.dirname(db), 'codex');
 fs.mkdirSync(codexHome, { recursive: true });
 const { Store } = require('../core/store.cjs');
+
+function mockSession(initial, paddingMiB = 0) {
+  const { randomUUID } = require('node:crypto');
+  const { DatabaseSync } = require('node:sqlite');
+  const home = path.join(codexHome, 'sessions', '2026', '01', '01');
+  fs.mkdirSync(home, { recursive: true });
+  const id = randomUUID();
+  const filename = path.join(home, 'rollout-2026-01-01T12-00-00-' + id + '.jsonl');
+  const index = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+  try {
+    index.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER DEFAULT 0)');
+    index.prepare('INSERT INTO threads(id,rollout_path) VALUES (?,?)').run(id, filename);
+  } finally { index.close(); }
+  const append = (type, at = Date.now()) => fs.appendFileSync(filename,
+    JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type, turn_id: 't' } }) + '\n',
+  );
+  append(initial);
+  if (paddingMiB) {
+    const line = JSON.stringify({ timestamp: new Date().toISOString(), type: 'compacted',
+      payload: { message: 'x'.repeat(1024 * 1024) } }) + '\n';
+    for (let i = 0; i < paddingMiB; i++) fs.appendFileSync(filename, line);
+    append('item_completed');
+  }
+  return { id, append };
+}
+
+function sessionFixture() {
+  const { randomUUID } = require('node:crypto');
+  const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+  try {
+    // The original two-second polling loop would take over 30 seconds to resolve this turn.
+    const running = mockSession('task_started', 66), ended = mockSession('task_complete');
+    const replacement = mockSession('task_complete').id;
+    const { id: projectId, leadId } = s.call('createProject', { name: '观察会话', sessionId: randomUUID() });
+    const { id: departmentId, leadId: manager } = s.call('createDepartment', { projectId, name: '研发组' });
+    // Neither an unknown session nor an unbound member has a confirmed turn.
+    for (const memberId of [leadId, manager]) {
+      s.call('updateMember', { actorId: memberId, memberId, activity: 'coordinate' });
+    }
+    const worker = (name, sessionId) => s.call('createMember', { departmentId, name, role: '工程师', sessionId });
+    const idle = worker('小雨', running.id);
+    s.call('report', { fromId: idle.id, text: '上轮交付已确认。' });
+    const active = worker('小雪', ended.id);
+    const job = s.call('createPack', { projectId, assigneeId: active.id, title: '恢复旧存档' });
+    s.call('startPack', { packId: job.id });
+    s.call('progressPack', { packId: job.id, actorId: active.id, progress: 42, note: '已恢复历史存档。' });
+    return { projectId, idle, running, ended, replacement };
+  } finally {
+    s.close();
+  }
+}
+
+async function verifySessions(p, { projectId, idle, running, ended, replacement }) {
+  const wait = { timeout: 7500 };
+  const card = (name) => p.locator('.tree .member').filter({ hasText: name });
+  const rain = card('小雨'), snow = card('小雪');
+  const s = new Store(db, { capacity: () => ({ maxHeavy: 2 }) });
+  try {
+    const before = s.call('snapshot', { projectId });
+    await rain.locator('[data-session=running]').waitFor(wait);
+    await rain.locator('.status.s-working .work-bars').waitFor();
+    await snow.locator('[data-session=ended]').waitFor();
+    await snow.locator('.status.s-waiting').waitFor();
+    assert.equal(await snow.locator('.current-work b').innerText(), '42%');
+    assert.equal(await rain.locator('.work-sheen').count(), 1);
+    assert.equal(await snow.locator('.work-sheen, .work-bars, .dot.working').count(), 0);
+    await p.locator('.root-employee [data-session=unknown]').waitFor();
+    await p.locator('.root-employee .status.s-waiting').waitFor();
+    await p.locator('.boss .member:has([data-session=unbound]) .status.s-waiting').waitFor();
+    await p.locator('.session-summary').getByText('已绑定 3 / 4').waitFor();
+    const read = (projectId) => p.evaluate((projectId) => window.office.call('sessionStates', { projectId }), projectId);
+    assert.deepEqual(await read('example'), {});
+    assert.deepEqual(Object.keys(await read(projectId)).sort(), [running.id, ended.id].sort());
+    const workCount = p.locator('.inspector .dot.working + span + b');
+    assert.equal(await workCount.innerText(), '1');
+    running.append('turn_aborted');
+    await rain.locator('[data-session=interrupted]').waitFor(wait);
+    assert.equal(await workCount.innerText(), '0');
+    await rain.locator('.s-sleeping').waitFor();
+    await snow.click();
+    const detail = p.locator('.session-detail');
+    await detail.locator('[data-session=ended]').waitFor();
+    await p.locator('.inspector .status.s-waiting').waitFor();
+    ended.append('turn_started');
+    await detail.locator('[data-session=running]').waitFor(wait);
+    await snow.locator('.status.s-working').waitFor();
+    assert.equal(await snow.locator('.work-sheen, .work-bars, .dot.working').count(), 3);
+    ended.append('task_complete');
+    await detail.locator('[data-session=ended]').waitFor(wait);
+    await snow.locator('.status.s-waiting').waitFor();
+    assert.equal(await snow.locator('.current-work b').innerText(), '42%');
+    assert.equal(await snow.locator('.work-sheen, .work-bars, .dot.working').count(), 0);
+    await p.locator('.inspector .status.s-waiting').waitFor();
+    await rain.click();
+    await detail.locator('[data-session=interrupted]').waitFor(wait);
+    await rain.locator('.s-sleeping').waitFor();
+    await p.getByRole('button', { name: '成员列表', exact: true }).click();
+    const row = p.locator('button.listrow').filter({ hasText: '小雨' });
+    await row.locator('[data-session=interrupted]').waitFor();
+    await p.locator('button.listrow [data-session=unbound]').waitFor();
+    const jobRow = p.locator('button.listrow').filter({ hasText: '小雪' });
+    await jobRow.locator('.status.s-waiting').waitFor();
+    ended.append('turn_started');
+    await jobRow.locator('[data-session=running]').waitFor(wait);
+    await jobRow.locator('.status.s-working .work-bars').waitFor();
+    ended.append('turn_aborted');
+    await jobRow.locator('[data-session=interrupted]').waitFor(wait);
+    await jobRow.locator('.status.s-waiting').waitFor();
+    assert.equal(await jobRow.locator('.work-sheen').count(), 0);
+    ended.append('turn_started', Date.now() - 310_000);
+    await jobRow.locator('[data-session=stale]').waitFor(wait);
+    await jobRow.locator('.status.s-waiting').waitFor();
+    assert.equal(await jobRow.locator('.work-sheen').count(), 0);
+    assert.deepEqual(s.call('snapshot', { projectId }), before);
+    assert.equal(s.call('getLimits', { projectId }).project.active, 1);
+    s.call('updateMember', { memberId: idle.id, sessionId: replacement, expectedSessionId: running.id });
+    await row.locator('[data-session=ended]').waitFor(wait);
+    assert.deepEqual(Object.keys(await read(projectId)).sort(), [replacement, ended.id].sort());
+    await row.locator('.s-sleeping').waitFor();
+    await verifyViewer(p);
+  } finally {
+    s.close();
+  }
+}
 
 async function verifyViewer(p) {
   const controls = await p
@@ -829,7 +953,8 @@ async function verifyViews(app, p) {
       env: { ...process.env, CODEX_HOME: codexHome, AGENTOFFICE_DB: db },
       timeout: 20000,
     });
-  let staged, leadId;
+  let staged, leadId, reviewSession;
+  if (only === 'sessions') staged = sessionFixture();
   const firstLines = '质量组和架构组已就位。原有三个组继续开发。';
   const originalReport = firstLines + '已核对所有会话绑定，两组均为 staffed，未绑定 0。详细检查记录已附在各自的任务中。';
   if (only === 'sync') {
@@ -842,7 +967,10 @@ async function verifyViews(app, p) {
       const dev = s.call('createDepartment', { projectId, name: '研发组' });
       const qa = s.call('createDepartment', { projectId, name: '质量组' });
       const worker = s.call('createMember', { departmentId: dev.id, name: '小雨', role: '工程师' });
-      const memberId = s.call('createMember', { departmentId: qa.id, name: '青栀', role: '桌面与存档审查' }).id;
+      reviewSession = mockSession('task_complete');
+      const memberId = s.call('createMember', {
+        departmentId: qa.id, name: '青栀', role: '桌面与存档审查', sessionId: reviewSession.id,
+      }).id;
       s.call('updateMember', { memberId, status: 'sleeping' });
       const packId = s.call('createPack', {
         projectId, title: '存档恢复与异常流程', assigneeId: worker.id, reviewerId: memberId,
@@ -885,7 +1013,9 @@ async function verifyViews(app, p) {
       assert.equal(await app.evaluate(({ app }) => app.getVersion()), require('../package.json').version);
       await p.locator('.tree .member').first().waitFor();
     }
-    if (only === 'sync') {
+    if (only === 'sessions') {
+      await verifySessions(p, staged);
+    } else if (only === 'sync') {
       const card = p.locator('.twig .member').filter({ hasText: '青栀' });
       const detail = p.getByTestId('member-activity');
       const wait = { timeout: 6500 };
@@ -907,6 +1037,10 @@ async function verifyViews(app, p) {
       try {
         const { actorId, memberId, packId, expectedRevision } = staged;
         const { activity } = invoke(s, 'updateMember', staged);
+        await detail.getByText('已登记的工作').waitFor(wait);
+        await card.locator('.status.s-waiting').waitFor();
+        assert.equal(await card.locator('.work-sheen').count(), 0);
+        reviewSession.append('task_started');
         await card.locator('.s-working .work-bars').waitFor(wait);
         await card.getByText('验收中').waitFor();
         assert.equal(await card.locator('.work-sheen').count(), 1);
@@ -924,11 +1058,13 @@ async function verifyViews(app, p) {
         await verifyViewer(p);
         if (process.env.AGENTOFFICE_SCREENSHOTS)
           await p.screenshot({ path: path.join(root, 'work', 'sync.png') });
-        await card.locator('.s-waiting').waitFor(wait);
+        reviewSession.append('task_complete');
+        await card.locator('.status.s-waiting').waitFor(wait);
+        await detail.waitFor({ state: 'hidden', ...wait });
         assert.equal(await p.locator('.work-sheen').count(), 0);
-        await detail.waitFor({ state: 'hidden' });
         await p.getByText('待此成员验收').waitFor();
         invoke(s, 'updateMember', staged);
+        reviewSession.append('task_started');
         await card.locator('.work-bars').waitFor(wait);
         await hit('成员列表');
         await p.locator('.listrow.hd').getByText('建议强度').waitFor();
@@ -938,8 +1074,10 @@ async function verifyViews(app, p) {
         await p.getByTitle('返回项目概览').click();
         await p.getByText('正在检查第 1 版').waitFor();
         invoke(s, 'reviewPack', { actorId, packId, expectedRevision, accept: true });
-        await card.locator('.s-sleeping').waitFor(wait);
         await p.locator('.root-employee .s-sleeping').waitFor(wait);
+        await card.getByText('工作中', { exact: true }).waitFor(wait);
+        reviewSession.append('task_complete');
+        await card.locator('.s-sleeping').waitFor(wait);
         assert.equal(await p.locator('.tree .member .s-sleeping').count(), 4);
         assert.equal(await p.locator('.tree .member .s-idle').count(), 1);
         const sleep = await card.evaluate((el) => ({

@@ -3,6 +3,7 @@ const { app, BrowserWindow, ipcMain, dialog, clipboard } = require('electron');
 const path = require('node:path'),
   fs = require('node:fs');
 const { Store, defaultDbPath } = require('./core/store.cjs');
+const { createSessionObserver } = require('./core/session-observer.cjs');
 const hw = require('./core/capacity.cjs');
 const { pathToFileURL } = require('node:url');
 const populate = require('./demo.cjs');
@@ -41,6 +42,8 @@ async function registration() {
   }
 }
 const base = path.dirname(defaultDbPath());
+const observeSessions = createSessionObserver();
+let displayedProject;
 let win, db, example, watcher, version, activityExpiry;
 
 function reader() {
@@ -87,6 +90,7 @@ function load(projectId) {
   const expiry = Math.min(...snap.members.filter((m) => m.activity).map((m) => Date.parse(m.activity.expiresAt)));
   if (Number.isFinite(expiry))
     activityExpiry = setTimeout(() => notify(), Math.max(1, expiry - Date.now() + 10));
+  displayedProject = id === 'example' ? null : id;
   return { ...snap, projects, demo: id === 'example' };
 }
 async function handle(action, arg) {
@@ -98,6 +102,12 @@ async function handle(action, arg) {
     return true;
   }
   if (action === 'load') return load(arg.projectId);
+  if (action === 'sessionStates') {
+    // Never accept file paths or thread IDs from the renderer. Recheck bindings on every read.
+    if (!displayedProject || arg?.projectId !== displayedProject) return {};
+    const rows = db.db.prepare("SELECT sessionId FROM members WHERE projectId=? AND sessionId<>''").all(displayedProject);
+    return observeSessions(rows.map((m) => m.sessionId));
+  }
   if (action === 'context') return (arg.demo ? demo() : db).call('context', arg.params);
   if (action === 'heavyLog') {
     return require('./bridge/tools.cjs').invoke(arg.demo ? demo() : db, 'heavyLog', arg.params);

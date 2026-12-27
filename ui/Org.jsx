@@ -1,6 +1,7 @@
 import { Panorama } from './Art';
 import { WorkSheen } from './WorkSheen';
 import { GlassOptics, RoleGlass } from './RoleGlass';
+import { SessionSignal, SessionDetail, SessionSummary } from './Sessions';
 import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
 
 import {
@@ -160,7 +161,7 @@ function LatestReport({ report, author }) {
   );
 }
 function Overview() {
-  const { data, byId, nav, viewTask } = useDesk(),
+  const { data, byId, nav, viewTask, memberStatus } = useDesk(),
     { project, packs, members, reports } = data;
   const running = packs
     .filter((p) => p.status === 'working' || p.reviewing)
@@ -175,7 +176,7 @@ function Overview() {
     ['waiting', '等待中'],
     ['sleeping', '休眠'],
     ['idle', '空闲'],
-  ].map(([s, n]) => [s, n, members.filter((m) => m.status === s).length]);
+  ].map(([s, n]) => [s, n, members.filter((m) => memberStatus(m) === s).length]);
   return (
     <>
       <div className="detailpart">
@@ -198,13 +199,13 @@ function Overview() {
       {!!running.length && (
         <div className="detailpart">
           <PanelTitle>
-            正在进行 <span className="count">{running.length}</span>
+            进行中的任务 <span className="count">{running.length}</span>
           </PanelTitle>
           <WorkList packs={running} />
         </div>
       )}
       <div className="detailpart">
-        <PanelTitle>成员状态</PanelTitle>
+        <PanelTitle>成员工作状态</PanelTitle>
         <div className="grid grid-cols-2 gap-x-6 gap-y-3">
           {statuses.map(([s, n, num]) => (
             <div key={s} className="flex items-center gap-2">
@@ -215,6 +216,7 @@ function Overview() {
           ))}
         </div>
       </div>
+      {!data.demo && <SessionSummary />}
       <div className="detailpart">
         <PanelTitle
           action={
@@ -261,7 +263,8 @@ function Overview() {
   );
 }
 function Profile({ m }) {
-  const { data, byId, select } = useDesk();
+  const { data, byId, select, memberStatus } = useDesk();
+  const status = memberStatus(m);
   const d = data.departments.find((x) => x.id === m.departmentId);
   const parent = m.kind === 'project' ? null : byId[m.kind === 'lead' ? data.project.leadId : d.leadId];
   const assigned = tasksFor(data, byId, m);
@@ -280,16 +283,17 @@ function Profile({ m }) {
             <div className="text-muted text-[13px] truncate">{m.role}</div>
           </div>
           <div className="ml-auto">
-            <Status value={m.status} memberId={m.id} activity={m.activity} />
+            <Status value={status} memberId={m.id} activity={m.activity} />
           </div>
         </div>
         <p className="leading-relaxed text-[13px] text-muted">
           {m.description || d?.description || '尚未填写职责'}
         </p>
+        {!data.demo && <SessionDetail member={m} />}
       </div>
       {m.activity && (
         <div className="detailpart" data-testid="member-activity">
-          <PanelTitle>当前工作</PanelTitle>
+          <PanelTitle>{status === 'working' ? '当前工作' : '已登记的工作'}</PanelTitle>
           {review && <BoxLink p={review} />}
           {m.activity.note && <p className="text-[13px] mt-2 break-words">{m.activity.note}</p>}
           <p className="subtle mt-2">
@@ -316,7 +320,7 @@ function Profile({ m }) {
           <dd title="成员登记的派工建议，实际强度以 Codex 本轮设置为准">
             {effortLabel[m.effort]} <span className="mono text-muted">{m.effort}</span>
           </dd>
-          <dt>Codex 会话</dt>
+          <dt>会话 ID</dt>
           <dd>
             {m.sessionId ? (
               <>
@@ -360,14 +364,13 @@ function Profile({ m }) {
   );
 }
 function MemberLine({ m, onSelect, top = false }) {
-  const { data, member, byId } = useDesk();
+  const { data, member, byId, memberStatus } = useDesk();
   const tasks = tasksFor(data, byId, m);
   const { accepted, total, pct } = summarize(tasks);
   const manager = m.kind !== 'worker';
   const pack = !manager && !m.activity && tasks[0]?.status !== 'done' ? tasks[0] : null;
   const activityTitle = m.activity?.title || m.activity?.note;
-  const running = pack?.status === 'working';
-  const s = running ? 'working' : m.status;
+  const s = memberStatus(m);
   return (
     <button
       title={[m.name, m.role, activityTitle || pack?.title].filter(Boolean).join(' · ')}
@@ -388,7 +391,14 @@ function MemberLine({ m, onSelect, top = false }) {
         </strong>
         <small>{m.role}</small>
       </div>
-      <Status memberId={m.id} value={s} activity={m.activity} />
+      {data.demo ? (
+        <Status memberId={m.id} value={s} activity={m.activity} />
+      ) : (
+        <span className="member-states">
+          <Status memberId={m.id} value={s} activity={m.activity} />
+          <SessionSignal member={m} compact />
+        </span>
+      )}
       {!manager && activityTitle && (
         <div className="current-work">
           <span className="truncate">{activityTitle}</span>
@@ -405,10 +415,10 @@ function MemberLine({ m, onSelect, top = false }) {
         </div>
       )}
       {pack && (
-        <div className={'current-work s-' + pack.status}>
+        <div className={'current-work s-' + (pack.status === 'working' ? s : pack.status)}>
           <span className="truncate">{pack.phase && phaseNames[pack.phase] + ' · '}{pack.title}</span>
           <b>
-            {!running && taskState(pack)} {(pack.status !== 'todo' || pack.progress > 0) && pack.progress + '%'}
+            {pack.status !== 'working' && taskState(pack)} {(pack.status !== 'todo' || pack.progress > 0) && pack.progress + '%'}
           </b>
           {(pack.status !== 'todo' || pack.progress > 0) && <Progress value={pack.progress} />}
         </div>
@@ -587,7 +597,7 @@ function MapView({ deps, onSelect, lead, views, viewKey }) {
   );
 }
 export default function Org({ views }) {
-  const { data, byId, member, select, focusDept, nav } = useDesk();
+  const { data, byId, member, select, focusDept, nav, memberStatus } = useDesk();
   const viewKey = data.project.id + ':' + focusDept;
   const [list, setList] = useState(false),
     [panel, showPanel] = useState(() => views.get(viewKey)?.panel ?? window.innerWidth >= 1150);
@@ -641,14 +651,16 @@ export default function Org({ views }) {
         </div>
         {list ? (
           <div className="scroll-list">
-            <div className="row-table">
+            <div className={'row-table' + (data.demo ? '' : ' with-sessions')}>
               <div className="listrow hd">
                 <span>成员</span>
                 <span>部门 / 岗位</span>
                 <span title="派工时建议使用的推理强度">建议强度</span>
-                <span>状态</span>
+                <span>工作状态</span>
+                {!data.demo && <span>Codex 会话</span>}
               </div>
               {rows.map((m) => {
+                const status = memberStatus(m);
                 const tasks = tasksFor(data, byId, m);
                 const { accepted, total } = summarize(tasks);
                 const active = m.kind === 'worker' && tasks[0]?.status !== 'done' && tasks[0];
@@ -658,7 +670,7 @@ export default function Org({ views }) {
                     onClick={() => onSelect(m.id)}
                     className={'listrow ' + (member?.id === m.id ? 'chosen' : '')}
                   >
-                    {m.status === 'working' && <WorkSheen memberId={m.id} />}
+                    {status === 'working' && <WorkSheen memberId={m.id} />}
                     <span className="flex items-center gap-3 min-w-0">
                       <Avatar m={m} />
                       <span className="truncate" title={m.name}>
@@ -683,8 +695,9 @@ export default function Org({ views }) {
                     </span>
                     <span className="mono" title={'建议推理强度 · ' + effortLabel[m.effort]}>{m.effort}</span>
                     <span>
-                      <Status memberId={m.id} value={m.status} activity={m.activity} />
+                      <Status memberId={m.id} value={status} activity={m.activity} />
                     </span>
+                    {!data.demo && <SessionSignal member={m} />}
                   </button>
                 );
               })}

@@ -925,8 +925,48 @@ main {
 .org-layout .status {
   font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
 }
-.member > .status {
+.member .status {
   font-size: 11.5px;
+}
+.member-states {
+  display: grid;
+  gap: 2px;
+  min-width: 74px;
+  justify-items: end;
+}
+.session-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--mute);
+}
+.member-states .session-badge {
+  font-size: 11px;
+  gap: 4px;
+}
+.session-badge svg {
+  flex: none;
+}
+.session-badge[data-session="running"] {
+  color: var(--green);
+  font-weight: 550;
+}
+.session-badge[data-session="interrupted"] {
+  color: var(--waiting);
+}
+.session-badge[data-session="recent"] {
+  color: var(--blue);
+}
+.session-detail {
+  margin-top: 14px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.session-detail p {
+  font-weight: 400;
+  line-height: 1.6;
 }
 /* Clip just the reflection, keeping text, progress, focus rings and row separators intact. */
 button:has(> .work-sheen) {
@@ -1274,6 +1314,9 @@ dd .icon-btn {
 }
 .listrow {
   grid-template-columns: 1fr 1.45fr 0.68fr 80px;
+}
+.with-sessions .listrow {
+  grid-template-columns: minmax(94px, 1fr) minmax(110px, 1.55fr) 72px 76px 84px;
 }
 .packrow {
   grid-template-columns: minmax(170px, 2.3fr) minmax(90px, 0.98fr) minmax(80px, 0.8fr) 80px minmax(85px, 1fr) 86px;
